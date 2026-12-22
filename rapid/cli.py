@@ -28,6 +28,7 @@ def options(argv):
     p.add_argument("-jobs", type=int, default=min(os.cpu_count() or 1, 18), metavar="N")
     p.add_argument("--config", type=Path, help="Optional project description for custom layouts")
     p.add_argument("--cold", action="store_true", help="Start with empty build and import caches")
+    p.add_argument("--repair", action="store_true", help="Set aside the local cache and rebuild from source")
     p.add_argument("--json", action="store_true", help="Write a machine-readable build receipt")
     p.add_argument("--version", action="version", version="Rapid 0.1-dev")
     p.add_argument("actions", nargs="*", metavar="build|plan")
@@ -41,6 +42,8 @@ def options(argv):
         p.error("Conflicting SDK and destination")
     args.destination = DESTINATIONS.get(args.destination, SCOPES.get(args.sdk, "simulator"))
     args.plan = actions == ["plan"]
+    if args.repair and (args.plan or args.cold):
+        p.error("Use --repair for a regular build")
     if not args.project:
         matches = sorted(Path.cwd().glob("*.xcodeproj"))
         if len(matches) != 1:

@@ -75,7 +75,7 @@ def write_receipt(args, compiler, files, report):
               Path("/System/Library/CoreServices/SystemVersion.plist")]
     if args.config:
         pinned.append(args.config)
-    product = cache / args.target / "products" / report["key"] / source.name
+    product = args.products.store.products / report["key"] / source.name
     receipt = product.parent / "receipt.json"
     pinned.extend([receipt, cache / (source.parent.name + "-" + source.name + ".json")])
     roots = CONFIG["inputs"] + TARGETS[args.target]["inputs"]

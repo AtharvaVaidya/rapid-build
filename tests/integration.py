@@ -116,11 +116,30 @@ class ProjectTests(unittest.TestCase):
         self.title.write_text("func title(\n")
         self.assertIn("diagnostics", self.build(expect_failure=True))
         self.assertEqual(files(product), expected)
-        self.assertFalse((self.data / "Rapid.noindex/txn-active").exists())
+        self.assertFalse((self.data / "Rapid.noindex/entries/txn-active").exists())
         self.title.write_text('func title() -> String { "Repaired" }\n')
         edited = self.build()
         self.assertEqual(edited["incremental"]["Components"]["compiled"], 1)
         self.assert_matches_clean(edited)
+
+    def test_repair_cache_without_trusting_or_overwriting_modified_products(self):
+        first = self.build()
+        app = Path(first["product"])
+        expected = files(app)
+        root = self.data / "Rapid.noindex/entries"
+        relative = Path("app/products") / first["key"] / "Counter.app/Counter"
+        (root / relative).write_bytes(b"damaged")
+        self.assertIn("Damaged", self.build(expect_failure=True))
+        self.assertEqual(files(app), expected)
+        result = self.build(flags=["--repair"])
+        old = Path(result["quarantine"]) / "entries" / relative
+        self.assertEqual(old.read_bytes(), b"damaged")
+        self.assertEqual(files(app), expected)
+        self.assertEqual(result["reused"], 0)
+        self.assertEqual(self.build()["cache"], "local")
+        (app / "Counter").write_bytes(b"user edit")
+        self.assertIn("changed outside", self.build(flags=["--repair"], expect_failure=True))
+        self.assertEqual((app / "Counter").read_bytes(), b"user edit")
 
     def test_automatic_project_discovery(self):
         first = self.build(configured=False)

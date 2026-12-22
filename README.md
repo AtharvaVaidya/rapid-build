@@ -38,7 +38,9 @@ Rapid generates neither signing credentials nor a distributable archive. The dev
 
 ## Cache behavior
 
-The default output directory is `.build/rapid` under the project. It contains local compiler state and a separately published app. Repeated builds validate the inputs, cached app and installed copy in the products directory. Unmanaged products and edits to a published app stop publication. A failed compilation keeps diagnostics under `Rapid.noindex/diagnostics`.
+The default output directory is `.build/rapid` under the project. It contains local compiler state and a separately published app. Repeated builds validate the inputs, cached app and installed copy in the products directory. Unmanaged products and edits to a published app stop publication. A failed compilation keeps diagnostics under `Rapid.noindex/entries/diagnostics`.
+
+If a local cache entry is damaged, repeat the build with `--repair`. Rapid moves the old entries into a separate quarantine directory and rebuilds from source. The JSON result prints that directory. This preserves the existing app until the replacement is ready. It does not authorize replacing an externally edited app.
 
 A changed source can stop recompilation at a module boundary if the compiler emits the same importable interface and generated headers. Extension links may be reused when every input in the ordered link closure matches. Every build starts with a disposable work directory at a stable path. A lock protects compiler records that refer to it.
 

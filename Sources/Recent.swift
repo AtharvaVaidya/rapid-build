@@ -229,7 +229,7 @@ private func verify(_ args: [String], driver: String) throws -> Report {
         return nil
     }
     let env = ProcessInfo.processInfo.environment
-    guard !args.contains("--cold"), !args.contains("plan"),
+    guard !args.contains("--cold"), !args.contains("--repair"), !args.contains("plan"),
           env["TOOLCHAINS", default: ""].isEmpty, env["XCODE_XCCONFIG_FILE", default: ""].isEmpty else {
         throw Miss()
     }

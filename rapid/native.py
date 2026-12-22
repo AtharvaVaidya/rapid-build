@@ -16,7 +16,7 @@ from native_tools import Tools, layout_options
 from project import CONFIG, ROOT, TARGETS, configure
 from publish import publish
 from store import exclusive
-from workspace import transaction
+from workspace import local_cache, transaction
 
 
 def check_profile():
@@ -139,4 +139,14 @@ def build(args):
         if args.cold:
             with tempfile.TemporaryDirectory(dir=cache, prefix="cold-") as fresh:
                 return run(Path(fresh))
-        return run(cache)
+        state, saved = local_cache(cache, args.repair)
+        try:
+            result = run(state)
+        finally:
+            log = state / "events.json"
+            if log.is_file() and not log.is_symlink():
+                from inputs import atomic_bytes
+                atomic_bytes(cache / "events.json", log.read_bytes())
+        if saved:
+            result["quarantine"] = str(saved)
+        return result

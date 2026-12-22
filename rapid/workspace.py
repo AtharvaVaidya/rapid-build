@@ -21,6 +21,19 @@ def discard(work, owner):
     owner.unlink(missing_ok=True)
 
 
+def local_cache(root, repair=False):
+    """Only disposable cache entries move. The publication record and lock stay put."""
+    entries = root / "entries"
+    if entries.is_symlink() or (entries.exists() and not entries.is_dir()):
+        raise ValueError("Invalid cache entries directory")
+    saved = None
+    if entries.exists() and repair:
+        saved = Path(tempfile.mkdtemp(prefix="quarantine-", dir=root))
+        entries.rename(saved / "entries")
+    entries.mkdir(exist_ok=True, mode=0o700)
+    return entries, saved
+
+
 @contextmanager
 def transaction(state):
     # Called only under the exclusive build lock. Publish the ownership record
