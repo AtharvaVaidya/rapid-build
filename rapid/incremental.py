@@ -130,8 +130,13 @@ def seal(record):
     return digest(packed([record["key"], record["versions"], record["files"]]))
 
 
+def statistics(job):
+    _, _, _, versions, written, duration = job
+    return {"inputs": len(versions), "compiled": written, "seconds": duration}
+
+
 def save(job):
-    seed, key, folder, versions, written, duration = job
+    seed, key, folder, versions, _, _ = job
     seed.parent.mkdir(exist_ok=True)
     with tempfile.TemporaryDirectory(dir=seed.parent, prefix="stage-") as scratch:
         stage = Path(scratch) / "entry"
@@ -150,4 +155,4 @@ def save(job):
             exchange(stage, seed)
         else:
             stage.rename(seed)
-    return {"inputs": len(versions), "compiled": written, "seconds": duration}
+    return statistics(job)

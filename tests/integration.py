@@ -55,6 +55,13 @@ class ProjectTests(unittest.TestCase):
         control = self.build(cold=True)
         self.assertTrue(control["cold"])
         self.assertEqual(control["reused"], 0)
+        self.assertEqual(control["imports"]["published"], 0)
+        self.assertEqual(control["imports"]["offered"], 0)
+        self.assertEqual(control["cache"], "miss")
+        state = Path(control["product"]).parents[3] / "Rapid.noindex"
+        self.assertFalse((state / "entries").exists())
+        self.assertFalse(list(state.glob("cold-*")))
+        self.assertTrue(json.loads((state / "events.json").read_bytes()))
         self.assertEqual(files(Path(report["product"])), files(Path(control["product"])))
 
     def test_edits_keep_matching_the_clean_product(self):

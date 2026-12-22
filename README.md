@@ -28,7 +28,7 @@ bin/rapid build -project /path/to/App.xcodeproj -scheme App --packages /path/to/
 - Pick the app target by name. Custom layouts can use a [project description](Examples/Counter/rapid.json). Include all source, resource and configuration roots. Use a dedicated output directory outside the source tree or under its `.build` directory.
 - Omit `--packages` for local dependencies. For remote dependencies, supply an offline directory with `checkouts/` matching the resolved revisions and extracted binary frameworks under `artifacts/`. Checkouts and binaries must come from a trusted source. Fingerprinting detects changes and cannot establish provenance.
 - `-jobs N` controls the scheduler. By default the driver recompiles a changed Swift module as a unit. The optional `incremental` list enables isolated primary file jobs for named package modules in simulator Debug builds. The compiler may schedule affected files in addition to those edited.
-- `--cold` bypasses all earlier project products, module outputs and generated imports. It still uses the installed SDK, existing packages and normal filesystem caches. Build timing excludes installing the app and displaying the first frame.
+- `--cold` bypasses all earlier project products, module outputs and generated imports. It leaves the app and build trace in the output directory and skips writing disposable cache entries. It still uses the installed SDK, existing packages and normal filesystem caches. Build timing excludes installing the app and displaying the first frame.
 
 ## Boundaries
 

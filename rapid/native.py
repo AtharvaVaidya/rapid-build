@@ -109,7 +109,14 @@ def compile_product(args, state):
             product = Path(data["product"])
             if product.parent != work:
                 raise ValueError("Unexpected work directory")
-            data.update(products.publish(product, data))
+            if args.cold:
+                from store import rebase
+                bundle = state / products.store.app
+                product.rename(bundle)
+                rebase(bundle)
+                data.update(products.result(state, data, "miss"))
+            else:
+                data.update(products.publish(product, data))
         return data
     finally:
         atomic_json(state / "events.json", sorted(tool.events, key=lambda x: x["start"]))
@@ -123,7 +130,13 @@ def build(args):
     cache.mkdir(mode=0o700, exist_ok=True)
 
     def run(state):
-        report = compile_product(args, state)
+        try:
+            report = compile_product(args, state)
+        finally:
+            log = state / "events.json"
+            if log.is_file() and not log.is_symlink():
+                from inputs import atomic_bytes
+                atomic_bytes(cache / "events.json", log.read_bytes())
         report.update(destination=args.destination, configuration=args.configuration,
                       build_service="denied", cold=args.cold)
         if not args.plan:
@@ -140,13 +153,7 @@ def build(args):
             with tempfile.TemporaryDirectory(dir=cache, prefix="cold-") as fresh:
                 return run(Path(fresh))
         state, saved = local_cache(cache, args.repair)
-        try:
-            result = run(state)
-        finally:
-            log = state / "events.json"
-            if log.is_file() and not log.is_symlink():
-                from inputs import atomic_bytes
-                atomic_bytes(cache / "events.json", log.read_bytes())
+        result = run(state)
         if saved:
             result["quarantine"] = str(saved)
         return result

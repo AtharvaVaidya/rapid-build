@@ -9,7 +9,7 @@ import tempfile
 import time
 
 from inputs import ROOT, atomic_json, clone, digest, packed, read_json, scope
-from incremental import save as save_driver_job
+from incremental import save as save_driver_job, statistics
 from sdk_cache import ImportStore
 from store import tree, stream_hash, verify_trees
 
@@ -248,7 +248,7 @@ class Units:
         if prepared is None or not compiler.objects.keys() - self.hits:
             return
         self.imports, flags = prepared
-        self.imports.write = not self.hits and not self.imports.offered
+        self.imports.write = not self.args.cold and not self.hits and not self.imports.offered
         if self.imports.offered and not self.imports.in_place:
             # A binary framework's textual interface otherwise gets recompiled under each
             # new framework search path, bringing along a second set of system imports.
@@ -309,16 +309,22 @@ class Units:
         # All actions are finished. Recheck source inputs before publishing any artifact.
         self.products.unchanged()
         pending = sorted(compiler.objects.keys() - self.hits)
-        with ThreadPoolExecutor(8) as pool:
-            driver = {k: pool.submit(save_driver_job, job) for k, job in self.driver_jobs.items()}
-            import_task = pool.submit(self.imports.finish) if self.imports else None
-            tasks = [] if self.asset_hit else [pool.submit(self.save_assets)]
-            tasks.extend(pool.submit(self.save_module, name, compiler) for name in pending)
-            tasks.extend(pool.submit(self.save_link, name, *link) for name, link in self.linked.items() if link)
-            for task in tasks:
-                task.result()
-        return {"incremental": {k: task.result() for k, task in driver.items()},
-                "imports": import_task.result() if import_task else {"used": False},
+        if self.args.cold:
+            # This transaction is discarded. Report the work without copying its outputs.
+            drivers = {k: statistics(job) for k, job in self.driver_jobs.items()}
+            imports = self.imports.finish() if self.imports else {"used": False}
+        else:
+            with ThreadPoolExecutor(8) as pool:
+                jobs = {k: pool.submit(save_driver_job, job) for k, job in self.driver_jobs.items()}
+                import_task = pool.submit(self.imports.finish) if self.imports else None
+                tasks = [] if self.asset_hit else [pool.submit(self.save_assets)]
+                tasks.extend(pool.submit(self.save_module, name, compiler) for name in pending)
+                tasks.extend(pool.submit(self.save_link, name, *link) for name, link in self.linked.items() if link)
+                for task in tasks:
+                    task.result()
+                drivers = {k: task.result() for k, task in jobs.items()}
+                imports = import_task.result() if import_task else {"used": False}
+        return {"incremental": drivers, "imports": imports,
                 "asset_hit": self.asset_hit, "reused": len(self.hits), "unchanged_imports": sorted(self.unchanged_imports), "compiled_units": pending,
                 "relinked": sorted(self.linked), "reused_links": sorted(self.saved_links),
                 "unit_lookup": self.lookup, "unit_save": time.monotonic() - start}
