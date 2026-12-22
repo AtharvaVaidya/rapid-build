@@ -206,14 +206,21 @@ class Units:
             self.hits.add(name)
             self.unchanged_imports.add(name)
 
-    def start_imports(self, compiler):
-        if not compiler.objects.keys() - self.hits or self.args.cold_pcm:
+    def prepare_imports(self, compiler):
+        """Prepare the checked SDK inputs independently of generated sources and module lookups."""
+        if self.args.cold_pcm:
             return
         # Compatibility headers may depend on Swift declarations. Include their producer keys.
         headers = {k: self.keys[k] for k in compiler.headers}
         context = ["native", self.common, headers]
-        self.imports = ImportStore(self.build.tool.state, context, self.args.shared)
-        flags = self.imports.open(self.build.cache, populate=not self.hits, reuse=not self.args.rebuild)
+        store = ImportStore(self.build.tool.state, context, self.args.shared)
+        return store, store.open(self.build.cache, populate=False, reuse=not self.args.rebuild)
+
+    def bind_imports(self, compiler, prepared):
+        if prepared is None or not compiler.objects.keys() - self.hits:
+            return
+        self.imports, flags = prepared
+        self.imports.write = not self.hits and not self.imports.offered
         if self.imports.offered and not self.imports.in_place:
             # A binary framework's textual interface otherwise gets recompiled under each
             # new framework search path, bringing along a second set of system imports.

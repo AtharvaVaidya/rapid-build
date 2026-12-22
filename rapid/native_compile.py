@@ -142,13 +142,18 @@ class Compiler:
         self.objects = {}
         self.package_outputs = {}
         self.names = {}
-        for name, files in build.sources.items():
+
+    def plan_sources(self):
+        for name, files in self.build.sources.items():
             directory = self.root / name
             directory.mkdir()
             self.objects[name] = {str(f): directory / f"{i}.o" for i, f in enumerate(files)}
-            if name not in self.clang:
-                self.commands[name], self.names[name] = self.swift(name)
         self.primary_modules = primary_modules(CONFIG, self.tool, self.modules, self.objects)
+        self.build.units.load(self)
+        # Restored units need no new source overlays or compiler commands.
+        for name in self.objects:
+            if name not in self.clang and name not in self.build.units.hits:
+                self.commands[name], self.names[name] = self.swift(name)
 
     def c_imports(self, name, objc=False):
         args = []

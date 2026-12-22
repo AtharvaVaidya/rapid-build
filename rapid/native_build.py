@@ -78,12 +78,13 @@ def executable_stamp(bundle, compiler, expected):
 def assemble(tool, graph, args, products):
     build = Assembly(tool, graph, args)
     build.units = Units(build, products)
+    compiler = Compiler(build)
     with ThreadPoolExecutor(6) as pool:
+        imports = pool.submit(build.units.prepare_imports, compiler)
         if not build.units.restore_assets():
             build.stage(pool)
-        compiler = Compiler(build)
-        build.units.load(compiler)
-        build.units.start_imports(compiler)
+        compiler.plan_sources()
+        build.units.bind_imports(compiler, imports.result())
         compiler.execute()
     expected = getattr(args, "expect_links", None)
     evidence = {}
