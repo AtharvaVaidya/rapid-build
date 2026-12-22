@@ -81,9 +81,10 @@ def assemble(tool, graph, args, products):
     compiler = Compiler(build)
     with ThreadPoolExecutor(6) as pool:
         imports = pool.submit(build.units.prepare_imports, compiler)
+        modules = pool.submit(build.units.prepare_modules)
         if not build.units.restore_assets():
             build.stage(pool)
-        compiler.plan_sources()
+        compiler.plan_sources(modules.result())
         build.units.bind_imports(compiler, imports.result())
         compiler.execute()
     expected = getattr(args, "expect_links", None)

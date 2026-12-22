@@ -7,7 +7,7 @@ import tempfile
 import time
 
 from inputs import atomic_json, clone, digest, packed, read_json, scope
-from store import checked_dir, exclusive, tree
+from store import checked_dir, exclusive, tree, verify_trees
 
 
 def supported(name):
@@ -40,7 +40,7 @@ class ImportStore:
         data = self.source / "files"
         if (data.is_symlink() or receipt["key"] != self.key or not receipt["files"]
                 or receipt["digest"] != digest(packed([self.key, receipt["origin"], receipt["files"]]))
-                or not all(map(supported, receipt["files"])) or tree(data, parallel=True) != receipt["files"]):
+                or not all(map(supported, receipt["files"])) or not verify_trees({data: receipt["files"]})):
             raise ValueError("Damaged SDK cache entry")
         return receipt
 

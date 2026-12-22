@@ -143,13 +143,13 @@ class Compiler:
         self.package_outputs = {}
         self.names = {}
 
-    def plan_sources(self):
+    def plan_sources(self, prepared):
         for name, files in self.build.sources.items():
             directory = self.root / name
             directory.mkdir()
             self.objects[name] = {str(f): directory / f"{i}.o" for i, f in enumerate(files)}
         self.primary_modules = primary_modules(CONFIG, self.tool, self.modules, self.objects)
-        self.build.units.load(self)
+        self.build.units.load(self, prepared)
         # Restored units need no new source overlays or compiler commands.
         for name in self.objects:
             if name not in self.clang and name not in self.build.units.hits:

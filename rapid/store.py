@@ -108,6 +108,18 @@ def tree(bundle, parallel=False, *, chunked=False):
     return files
 
 
+def verify_trees(trees):
+    """Check regular-file receipts together, retaining each directory boundary."""
+    if not trees:
+        return True
+    helper = Path(__file__).resolve().parents[1] / ".build/recent"
+    if not helper.is_file():
+        return all(tree(path, parallel=True) == files for path, files in trees.items())
+    entries = [{"root": str(path), "files": files, "count": len(files)} for path, files in trees.items()]
+    raw = json.dumps(entries, separators=(",", ":")).encode()
+    return subprocess.run([helper, "--verify-trees"], input=raw).returncode == 0
+
+
 def contents(bundle, *, chunked=True):
     helper = Path(__file__).resolve().parents[1] / ".build/recent"
     if chunked and helper.is_file():

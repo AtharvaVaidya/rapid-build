@@ -175,8 +175,8 @@ private func verifyContents(_ reads: [Read]) throws {
     try result.requireSuccess()
 }
 
-private func verifyTree(_ base: String, roots: [String], input: [String: String]? = nil,
-                        bundle: [String: FileStamp]? = nil) throws {
+private func treeReads(_ base: String, roots: [String], input: [String: String]? = nil,
+                       bundle: [String: FileStamp]? = nil) throws -> [Read] {
     let ignored: Set<String> = [".git", ".build", ".swiftpm", "xcuserdata", ".DS_Store"]
     var seen: Set<String> = []
     var reads: [Read] = []
@@ -194,13 +194,19 @@ private func verifyTree(_ base: String, roots: [String], input: [String: String]
                     if errno != 0 { throw Miss() }
                     break
                 }
-                let child = withUnsafeBytes(of: &entry.pointee.d_name) {
-                    String(decoding: $0.prefix(Int(entry.pointee.d_namlen)), as: UTF8.self)
+                let length = Int(entry.pointee.d_namlen)
+                let name = withUnsafeBytes(of: &entry.pointee.d_name) {
+                    String(bytes: $0.prefix(length), encoding: .utf8)
                 }
+                guard let child = name else { throw Miss() }
                 if child == "." || child == ".." || (input != nil && ignored.contains(child)) { continue }
                 try visit(relative.isEmpty ? child : relative + "/" + child)
             }
         case S_IFREG:
+            if let files = bundle {
+                guard !relative.isEmpty, let index = files.index(forKey: relative),
+                      files[index].key.utf8.elementsEqual(relative.utf8) else { throw Miss() }
+            }
             let stamp = bundle?[relative]
             let size = metadata.st_size
             if let expected = input?[relative] ?? stamp?.digest {
@@ -229,7 +235,32 @@ private func verifyTree(_ base: String, roots: [String], input: [String: String]
         try visit(root)
     }
     guard seen.count == (input?.count ?? bundle?.count) else { throw Miss() }
-    try verifyContents(reads)
+    return reads
+}
+
+private func verifyTree(_ base: String, roots: [String], input: [String: String]? = nil,
+                        bundle: [String: FileStamp]? = nil) throws {
+    try verifyContents(treeReads(base, roots: roots, input: input, bundle: bundle))
+}
+
+/// Check all module receipts in one pass. An added file, missing file, wrong mode,
+/// symlink or changed byte in any directory rejects the entire batch.
+private func verifyDirectories() throws {
+    struct Tree: Decodable {
+        let root: String
+        let files: [String: FileStamp]
+        let count: Int
+    }
+    let data = FileHandle.standardInput.readDataToEndOfFile()
+    let trees = try JSONDecoder().decode([Tree].self, from: data)
+    var pending = [Read]()
+    for tree in trees {
+        guard tree.count == tree.files.count, tree.files.values.allSatisfy({ $0.digest != nil }) else {
+            throw Miss()
+        }
+        pending.append(contentsOf: try treeReads(tree.root, roots: [""], bundle: tree.files))
+    }
+    try verifyContents(pending)
 }
 
 private func verify(_ args: [String], driver: String) throws -> Report {
@@ -317,6 +348,10 @@ private struct Recent {
                 let args = CommandLine.arguments
                 let (stamp, generation) = try mirrorIdentity(args[2], hint: args[3], previous: args[4])
                 print(generation ?? "-", stamp)
+                return
+            }
+            if CommandLine.arguments.count == 2 && CommandLine.arguments[1] == "--verify-trees" {
+                try verifyDirectories()
                 return
             }
             let start = DispatchTime.now()

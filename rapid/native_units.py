@@ -11,7 +11,7 @@ import time
 from inputs import ROOT, atomic_json, clone, digest, packed, read_json, scope
 from incremental import save as save_driver_job
 from sdk_cache import ImportStore
-from store import tree, stream_hash
+from store import tree, stream_hash, verify_trees
 
 
 def fingerprints(graph, products):
@@ -46,14 +46,22 @@ def fingerprints(graph, products):
     return assets, common, used, recipes
 
 
-def validate(directory, key, kind):
+def _receipt(directory, key, kind):
     receipt = directory / "receipt.json"
     files = directory / "files"
     if any(p.is_symlink() for p in (directory, receipt, files)):
         raise ValueError(f"Unexpected symlink in {kind} cache")
     record = read_json(receipt)
-    if (record["key"] != key or record["kind"] != kind or
-            tree(files, parallel=kind == "assets") != record["files"]):
+    if record["key"] != key or record["kind"] != kind or not isinstance(record["files"], dict):
+        raise ValueError(f"Invalid {kind} receipt {key}")
+    return files, record
+
+
+def validate(directory, key, kind):
+    files, record = _receipt(directory, key, kind)
+    valid = (verify_trees({files: record["files"]}) if kind == "assets"
+             else tree(files) == record["files"])
+    if not valid:
         raise ValueError(f"Damaged {kind} cache entry {key}")
     return files, record
 
@@ -81,13 +89,32 @@ class Units:
         self.asset_hit = False
         self.lookup = 0.0
 
-    def candidate(self, key, kind):
+    def _find(self, key, kind):
         if not self.args.rebuild:
             for root in self.readers:
                 path = root / kind / key
                 if path.exists() or path.is_symlink():
-                    return validate(path, key, kind)
+                    return path
         return None
+
+    def candidate(self, key, kind):
+        path = self._find(key, kind)
+        return validate(path, key, kind) if path else None
+
+    def prepare_modules(self):
+        # Keys are known before generated sources are available. Validate all direct
+        # hits together while the compiler imports and resource template are prepared.
+        start = time.monotonic()
+        checked, trees = {}, {}
+        for name, key in self.keys.items():
+            path = self._find(key, "modules")
+            if path:
+                files, record = _receipt(path, key, "modules")
+                checked[name] = files, record
+                trees[files] = record["files"]
+        if not verify_trees(trees):
+            raise ValueError("Damaged modules cache")
+        return checked, time.monotonic() - start
 
     def restore_assets(self):
         start = time.monotonic()
@@ -121,10 +148,7 @@ class Units:
             parts["header.h"] = compiler.maps[name].parent / (name + "-Swift.h")
         return parts
 
-    def restore(self, name, compiler, previous=None, check=None):
-        source = self.candidate(previous or self.keys[name], "modules")
-        if not source:
-            return None
+    def restore(self, name, compiler, source, previous=None, check=None):
         files, record = source
         if check is not None and record.get("imports") != check:
             raise ValueError(f"Import cache mismatch for {name}")
@@ -167,12 +191,14 @@ class Units:
             return {"name": name}
         self.write("links", key, pack)
 
-    def load(self, compiler):
+    def load(self, compiler, prepared):
+        checked, elapsed = prepared
+        if checked.keys() - compiler.objects.keys():
+            raise ValueError("Unexpected module in cache")
         start = time.monotonic()
         with ThreadPoolExecutor(8) as pool:
-            results = pool.map(lambda name: self.restore(name, compiler), compiler.objects)
-            self.hits = {name for name in results if name}
-        self.lookup += time.monotonic() - start
+            self.hits = set(pool.map(lambda n: self.restore(n, compiler, checked[n]), checked))
+        self.lookup += elapsed + time.monotonic() - start
 
     def finish_interface(self, name, compiler):
         """Only propagate a changed import when its *actual* compiler inputs differ."""
@@ -202,7 +228,9 @@ class Units:
         candidate = read_json(index)
         if not isinstance(candidate, str) or not re.fullmatch("[0-9a-f]{64}", candidate):
             raise ValueError("Invalid import cache key")
-        if self.restore(name, compiler, candidate, key):
+        source = self.candidate(candidate, "modules")
+        if source:
+            self.restore(name, compiler, source, candidate, key)
             self.hits.add(name)
             self.unchanged_imports.add(name)
 
