@@ -112,13 +112,14 @@ class Manifests:
         identity, (path, revision) = item
         if path.name.lower() != identity or not (path / "Package.swift").is_file():
             raise ValueError(f"Invalid package root for {identity}")
-        if revision:
-            if git(path, "rev-parse", "HEAD") != revision or git(path, "status", "--porcelain", "--untracked-files=normal"):
-                raise ValueError(f"Package checkout differs from pinned revision for {identity}")
         files = {m.name: digest(m.read_bytes()) for m in path.glob("Package*.swift")}
-        key = digest(packed([4, self.tool.info["build"], self.tool.info["tools"], identity, files, revision,
-                             getattr(self.tool, "mirror", None), scope()]))
-        for parent in self.readers:
+        mirror = getattr(self.tool, "mirror", None)
+        key = digest(packed([5, self.tool.info["build"], self.tool.info["tools"], identity, files, revision,
+                             mirror, scope()]))
+        # A checked manifest already binds the pin to all checkout and artifact contents.
+        # A plan without a mirror digest must validate the checkout again.
+        readers = self.readers if not revision or mirror else ()
+        for parent in readers:
             response = parent / identity / (key + ".json")
             if any(p.is_symlink() for p in (response, response.parent, parent)):
                 raise ValueError("Unexpected symlink in manifest cache")
@@ -127,6 +128,9 @@ class Manifests:
                 if record["key"] != key or record["digest"] != digest(packed([key, record["manifest"]])):
                     raise ValueError(f"Damaged manifest for {identity}")
                 return identity, restore(record["manifest"], path), False
+        if revision:
+            if git(path, "rev-parse", "HEAD") != revision or git(path, "status", "--porcelain", "--untracked-files=normal"):
+                raise ValueError(f"Package checkout differs from pinned revision for {identity}")
         out = self.state / identity
         out.mkdir(parents=True, exist_ok=True)
         cmd = [self.tool.bin / "swift-package", "--package-path", path, "--manifest-cache", "local"]

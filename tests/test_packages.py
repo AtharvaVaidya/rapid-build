@@ -6,11 +6,14 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from types import SimpleNamespace
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "rapid"))
 
 from native_cache import mirror_stamp
+from native_packages import Manifests
 
 
 class PackageTests(unittest.TestCase):
@@ -37,6 +40,48 @@ class PackageTests(unittest.TestCase):
         expected = subprocess.check_output([ROOT / ".build/recent", "--mirror", self.mirror], text=True).strip()
         self.assertEqual(actual, expected)
         return actual
+
+    def test_checked_pin_reuses_only_the_verified_package_tree(self):
+        repo = self.file.parent
+        manifest = repo / "Package.swift"
+        manifest.write_text("// package input\n")
+        src = repo / "Value.swift"
+        src.write_text("let value = 13\n")
+        env = dict(os.environ, HOME=str(self.root), GIT_CONFIG_NOSYSTEM="1",
+                   GIT_CONFIG_GLOBAL=os.devnull, GIT_TERMINAL_PROMPT="0")
+
+        def version(*args):
+            return subprocess.check_output(["git", "-c", "user.name=Fixture", "-c", "user.email=local@invalid",
+                                            "-c", "core.hooksPath=/dev/null", *args],
+                                           cwd=repo, env=env, text=True).strip()
+
+        version("init", "-q")
+        version("add", ".")
+        version("commit", "-qm", "Record fixture")
+        revision = version("rev-parse", "HEAD")
+        tool = SimpleNamespace(info={"build": "fixture", "tools": {}}, bin=self.root,
+                               manifest=lambda *_: {"packageKind": {"root": [str(repo)]}, "dependencies": []})
+        reader = Manifests(tool, self.state, self.mirror)
+        package = ("package", (repo, revision))
+
+        def evaluate():
+            tool.mirror = self.verify()
+            return reader.evaluate(package)[2]
+
+        self.assertTrue(evaluate())
+        with patch("native_packages.git", side_effect=AssertionError("repeated checkout inspection")):
+            self.assertFalse(evaluate())
+        self.image.write_bytes(b"replacement")
+        self.assertTrue(evaluate())
+        self.file.write_bytes(b"edited header")
+        self.assertTrue(evaluate())
+        self.assertFalse(evaluate())
+        src.write_text("let value = 9999\n")
+        with self.assertRaisesRegex(ValueError, "pinned revision"):
+            evaluate()
+        tool.mirror = None
+        with self.assertRaisesRegex(ValueError, "pinned revision"):
+            reader.evaluate(package)
 
     def test_ignored_file_and_binary_in_place(self):
         original = self.verify()
