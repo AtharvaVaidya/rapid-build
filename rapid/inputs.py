@@ -10,6 +10,7 @@ from pathlib import Path
 import platform
 import plistlib
 import shutil
+import stat
 import subprocess
 import tempfile
 
@@ -38,6 +39,49 @@ PLATFORMS = {"simulator": "iPhoneSimulator", "device": "iPhoneOS"}
 CONFIGURATIONS = ("Debug", "Release")
 
 
+def plugin_paths(developer):
+    usr = developer / "Toolchains/XcodeDefault.xctoolchain/usr"
+    platform_usr = developer / "Platforms/iPhoneOS.platform/Developer/usr"
+    host = usr / "lib/swift/host/plugins"
+    return (platform_usr / "lib/swift/host/plugins", platform_usr / "local/lib/swift/host/plugins",
+            host, host / "testing", usr / "local/lib/swift/host/plugins")
+
+
+def tool_files(developer):
+    """Observe tool replacements within one local installation, including newly installed plugins."""
+    usr = developer / "Toolchains/XcodeDefault.xctoolchain/usr"
+    names = ("swiftc", "swift-frontend", "swift-package", "clang", "clang++", "ld", "lipo", "strip")
+    files = [usr / "bin" / name for name in names]
+    files.extend((developer / "usr/bin/actool", usr / "lib/swift/host/libSwiftInProcPluginServer.dylib"))
+    result = {}
+
+    def visit(path, optional=False):
+        if str(path) in result:
+            return
+        try:
+            meta = path.stat()
+        except FileNotFoundError:
+            if not optional:
+                raise
+            result[str(path)] = []
+            return
+        result[str(path)] = [meta.st_dev, ctypes.c_int64(meta.st_ino).value, meta.st_mode,
+                             meta.st_size, meta.st_mtime_ns, meta.st_ctime_ns]
+        if stat.S_ISDIR(meta.st_mode):
+            if path.is_symlink():
+                raise ValueError("Unsupported plugin directory symlink")
+            for child in path.iterdir():
+                visit(child)
+        elif not stat.S_ISREG(meta.st_mode):
+            raise ValueError("Unexpected compiler input")
+
+    for path in files:
+        visit(path)
+    for path in plugin_paths(developer):
+        visit(path, optional=True)
+    return result
+
+
 def toolchain(destination="simulator", configuration="Debug") -> dict:
     if platform.machine() != "arm64":
         raise RuntimeError("The build requires an arm64 host")
@@ -50,7 +94,6 @@ def toolchain(destination="simulator", configuration="Debug") -> dict:
     family = PLATFORMS[destination]
     sdk = (developer / f"Platforms/{family}.platform/Developer/SDKs/{family}.sdk").resolve()
     version = plistlib.loads((developer.parent / "version.plist").read_bytes())
-    swift = developer / "Toolchains/XcodeDefault.xctoolchain/usr/bin/swift-frontend"
     if os.environ.get("TOOLCHAINS") or os.environ.get("XCODE_XCCONFIG_FILE"):
         raise RuntimeError("Custom compiler and build setting overrides require the normal build")
     return {
@@ -61,7 +104,7 @@ def toolchain(destination="simulator", configuration="Debug") -> dict:
         "sdk_build": plistlib.loads((sdk / "System/Library/CoreServices/SystemVersion.plist").read_bytes())["ProductBuildVersion"],
         "version": version["CFBundleShortVersionString"],
         "sdk_settings": digest((sdk / "SDKSettings.plist").read_bytes()),
-        "swift": [swift.stat().st_size, swift.stat().st_mtime_ns], "flags": FLAGS,
+        "tools": tool_files(developer), "flags": FLAGS,
     }
 
 

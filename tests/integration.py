@@ -170,7 +170,17 @@ class ProjectTests(unittest.TestCase):
     def test_automatic_project_discovery(self):
         first = self.build(configured=False)
         self.assertEqual(first["source_count"], 5)
-        self.assertEqual(self.build(configured=False)["cache"], "local")
+        self.assertEqual(self.build(configured=False)["build_service"], "unused")
+        cache = self.data / "Rapid.noindex"
+        proof = cache / "recent.json"
+        record = json.loads(proof.read_bytes())
+        linker = next(key for key in record["tools"] if key.endswith("/bin/ld"))
+        record["tools"][linker][-1] -= 1
+        proof.write_text(json.dumps(record))
+        (cache / "recent.sha256").write_text(json.dumps(hashlib.sha256(proof.read_bytes()).hexdigest()))
+        # The fast verifier rejects a stale tool even if the proof is internally consistent.
+        self.assertEqual(self.build(configured=False)["build_service"], "denied")
+        self.assertEqual(self.build(configured=False)["build_service"], "unused")
 
 
 if __name__ == "__main__":

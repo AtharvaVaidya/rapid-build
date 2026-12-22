@@ -69,7 +69,6 @@ def write_receipt(args, compiler, files, report):
     source = Path(report["product"])
     dev = Path(compiler["developer"])
     sdk = Path(compiler["sdk"])
-    program = dev / "Toolchains/XcodeDefault.xctoolchain/usr/bin/swift-frontend"
     pinned = [dev.parent / "version.plist", sdk / "SDKSettings.plist",
               sdk / "System/Library/CoreServices/SystemVersion.plist",
               Path("/System/Library/CoreServices/SystemVersion.plist")]
@@ -82,7 +81,7 @@ def write_receipt(args, compiler, files, report):
     hit = {k: report[k] for k in ("product", "key", "target", "entries", "source_count",
                                   "destination", "configuration")}
     proof = dict(request=req, roots=roots, files=files, product=str(product), driver=driver(),
-                 tool=str(program), swift=compiler["swift"], selected=args.selected, mirror=compiler["mirror"],
+                 tools=compiler["tools"], selected=args.selected, mirror=compiler["mirror"],
                  pinned={str(p): sha(p) for p in pinned}, report=hit,
                  generation=args.products.generation, contents=read_json(receipt)["files"])
     if args.config and (sha(args.config) != proof["pinned"][str(args.config)] or read_json(args.config) != CONFIG):

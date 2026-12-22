@@ -116,7 +116,7 @@ class Manifests:
             if git(path, "rev-parse", "HEAD") != revision or git(path, "status", "--porcelain", "--untracked-files=normal"):
                 raise ValueError(f"Package checkout differs from pinned revision for {identity}")
         files = {m.name: digest(m.read_bytes()) for m in path.glob("Package*.swift")}
-        key = digest(packed([3, self.tool.info["build"], self.tool.info["swift"], identity, files, revision,
+        key = digest(packed([4, self.tool.info["build"], self.tool.info["tools"], identity, files, revision,
                              getattr(self.tool, "mirror", None), scope()]))
         for parent in self.readers:
             response = parent / identity / (key + ".json")

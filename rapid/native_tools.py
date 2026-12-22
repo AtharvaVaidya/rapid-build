@@ -8,7 +8,7 @@ import plistlib
 import subprocess
 import time
 
-from inputs import PLATFORMS, atomic_json, toolchain
+from inputs import PLATFORMS, atomic_json, plugin_paths, toolchain
 from project import CONFIG
 
 
@@ -133,8 +133,7 @@ class Tools:
 
     def swift(self, module, minimum, products, sdk_map, cache):
         host = self.lib / "host"
-        plugin = self.dev / "Platforms/iPhoneOS.platform/Developer/usr"
-        paths = [plugin / "lib/swift/host/plugins", plugin / "local/lib/swift/host/plugins"]
+        paths = plugin_paths(self.dev)
         options = (["-O"] if self.release else ["-enable-testing", "-Onone", "-D", "DEBUG"])
         clang = (["-Xcc", "-D_LIBCPP_HARDENING_MODE=_LIBCPP_HARDENING_MODE_FAST"] if self.release else
                  ["-Xcc", "-D_LIBCPP_HARDENING_MODE=_LIBCPP_HARDENING_MODE_DEBUG", "-Xcc", "-DDEBUG=1"])
@@ -145,8 +144,7 @@ class Tools:
                 "-no-serialize-debugging-options", "-enable-experimental-feature", "DebugDescriptionMacro",
                 *clang, "-module-name", module, "-disable-clang-spi",
                 "-target-sdk-version", self.version, "-target-sdk-name", self.sdk_name + self.version,
-                *[v for p in paths for v in ("-plugin-path", str(p))],
+                *[v for p in paths[:2] for v in ("-plugin-path", str(p))],
                 "-in-process-plugin-server-path", str(host / "libSwiftInProcPluginServer.dylib"),
-                "-plugin-path", str(host / "plugins"), "-plugin-path", str(host / "plugins/testing"),
-                "-plugin-path", str(self.tc / "local/lib/swift/host/plugins"),
+                *[v for p in paths[2:] for v in ("-plugin-path", str(p))],
                 "-parse-as-library", "-explicit-swift-module-map-file", str(sdk_map)]

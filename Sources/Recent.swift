@@ -48,9 +48,9 @@ private struct Proof: Decodable {
     let request: Request
     let roots: [String]
     let files, driver, pinned: [String: String]
-    let product, tool, selected: String
+    let product, selected: String
     let mirror, generation: String?
-    let swift: [Int64]
+    let tools: [String: [Int64]]
     let contents: [String: FileStamp]
     let report: Report
 }
@@ -104,6 +104,21 @@ private func selectedDeveloper() throws -> String {
 private func verifyFiles(_ map: [String: String]) throws {
     for (path, expected) in map {
         guard try digest(path) == expected else { throw Miss() }
+    }
+}
+
+private func verifyTools(_ tools: [String: [Int64]]) throws {
+    guard !tools.isEmpty else { throw Miss() }
+    for (path, expected) in tools {
+        var info = stat()
+        guard stat(path, &info) == 0 else {
+            if errno == ENOENT && expected.isEmpty { continue }
+            throw Miss()
+        }
+        let modified = Int64(info.st_mtimespec.tv_sec) * 1_000_000_000 + Int64(info.st_mtimespec.tv_nsec)
+        let changed = Int64(info.st_ctimespec.tv_sec) * 1_000_000_000 + Int64(info.st_ctimespec.tv_nsec)
+        guard expected == [Int64(info.st_dev), Int64(bitPattern: info.st_ino), Int64(info.st_mode),
+                           info.st_size, modified, changed] else { throw Miss() }
     }
 }
 
@@ -259,10 +274,7 @@ private func verify(_ args: [String], driver: String) throws -> Report {
           req.data == data, req.driver == driver, req.developer == env["DEVELOPER_DIR", default: ""],
           try req.config == value("--config"), try req.packages == value("--packages", "-clonedSourcePackagesDirPath"),
           try p.selected == selectedDeveloper() else { throw Miss() }
-    var compiler = stat()
-    guard stat(p.tool, &compiler) == 0,
-          p.swift == [compiler.st_size, Int64(compiler.st_mtimespec.tv_sec) * 1_000_000_000
-                        + Int64(compiler.st_mtimespec.tv_nsec)] else { throw Miss() }
+    try verifyTools(p.tools)
     let sources = try fs.contentsOfDirectory(atPath: driver).filter { $0.hasSuffix(".py") }
     guard sources.allSatisfy({ p.driver[driver + "/" + $0] != nil }) else { throw Miss() }
     try verifyFiles(p.driver)
@@ -284,6 +296,8 @@ private func verify(_ args: [String], driver: String) throws -> Report {
     try verifyTree(root, roots: p.roots, input: p.files)
     try verifyFiles(p.pinned)
     try checkMirror()
+    try verifyTools(p.tools)
+    try verifyFiles(p.driver)
     return p.report
 }
 
