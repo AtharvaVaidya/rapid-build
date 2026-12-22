@@ -35,7 +35,7 @@ def local_cache(root, repair=False):
 
 
 @contextmanager
-def transaction(state):
+def transaction(state, defer=None):
     # Called only under the exclusive build lock. Publish the ownership record
     # first, so a process killed at any later step leaves a recoverable directory.
     work = state / "txn-active"
@@ -48,5 +48,11 @@ def transaction(state):
         fresh.rename(work)
     try:
         yield work
-    finally:
+    except BaseException:
         discard(work, owner)
+        raise
+    else:
+        if defer is None:
+            discard(work, owner)
+        else:
+            defer(discard, work, owner)

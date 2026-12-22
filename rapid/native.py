@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import os
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from pathlib import Path
 import subprocess
@@ -71,7 +72,7 @@ def select(args, version):
     return project
 
 
-def compile_product(args, state):
+def compile_product(args, state, defer=None):
     started = time.monotonic()
     tool = Tools(state, args.destination, args.configuration)
     if args.cold:
@@ -98,7 +99,7 @@ def compile_product(args, state):
         (mirror / "checkouts").mkdir(parents=True, exist_ok=True)
     packages = Manifests(tool, state, mirror)
     try:
-        with (nullcontext() if args.plan else transaction(state)) as work:
+        with (nullcontext() if args.plan else transaction(state, defer)) as work:
             with prefetch(tool, project, work, args.jobs):
                 packages.read(project)
                 graph = Graph(project, packages)
@@ -136,8 +137,19 @@ def build(args):
     cache.mkdir(mode=0o700, exist_ok=True)
 
     def run(state):
+        # Join even on exceptions before releasing the lock or deleting cold state.
+        with ThreadPoolExecutor(1) as pool:
+            return prepare(state, pool)
+
+    def prepare(state, pool):
+        cleanup = None
+
+        def defer(action, *parameters):
+            nonlocal cleanup
+            cleanup = pool.submit(action, *parameters)
+
         try:
-            report = compile_product(args, state)
+            report = compile_product(args, state, defer)
         finally:
             log = state / "events.json"
             if log.is_file() and not log.is_symlink():
@@ -148,7 +160,7 @@ def build(args):
         if not args.plan:
             source = Path(report["product"])
             folder = args.configuration + "-" + PLATFORMS[args.destination].lower()
-            report["product"] = str(publish(args.data, source, folder, report["key"]))
+            report["product"] = str(publish(args.data, source, folder, report["key"], cleanup))
             if not args.cold:
                 from recent import write_receipt
                 write_receipt(args, args.products.compiler, args.products.files, report)

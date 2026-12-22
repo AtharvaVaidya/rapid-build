@@ -123,6 +123,41 @@ class StoreTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "changed outside"):
             publish(self.data, self.bundle, "debug", "third")
 
+    def test_disposal_only_deferred_on_success(self):
+        state = self.data / "Rapid.noindex"
+        pending = []
+        with transaction(state, lambda f, *args: pending.append((f, args))) as work:
+            (work / "intermediate").touch()
+        self.assertTrue(work.is_dir())
+        self.assertEqual(len(pending), 1)
+        action, args = pending.pop()
+        action(*args)
+        self.assertFalse(work.exists())
+        with self.assertRaises(InterruptedError):
+            with transaction(state, lambda *args: pending.append(args)):
+                raise InterruptedError()
+        self.assertFalse(work.exists())
+        self.assertFalse(pending)
+
+    def test_cleanup_failure_blocks_first_publish_exchange_and_noop(self):
+        failure = concurrent.futures.Future()
+        failure.set_exception(OSError("disposal failed"))
+        marker = self.data / "Rapid.noindex/debug-Example.app.json"
+        with self.assertRaisesRegex(OSError, "disposal failed"):
+            publish(self.data, self.bundle, "debug", "first", failure)
+        self.assertFalse(marker.exists())
+        self.assertFalse((self.data / "Build/Products/debug/Example.app").exists())
+        dest = publish(self.data, self.bundle, "debug", "first")
+        record, before = marker.read_bytes(), contents(dest)
+        for key in ("first", "second"):
+            if key == "second":
+                self.program.write_bytes(b"replacement")
+            with self.assertRaisesRegex(OSError, "disposal failed"):
+                publish(self.data, self.bundle, "debug", key, failure)
+            self.assertEqual(marker.read_bytes(), record)
+            self.assertEqual(contents(dest), before)
+            self.assertFalse(list(dest.parent.glob(".publish-*")))
+
     def test_interrupted_workspace_is_reclaimed_only_if_owned(self):
         state = self.data / "Rapid.noindex"
         active = state / "txn-active"
