@@ -1,0 +1,289 @@
+"""Checked reuse of independently compiled units and generated resources."""
+from __future__ import annotations
+
+from concurrent.futures import ThreadPoolExecutor
+import graphlib
+import re
+from pathlib import Path
+import tempfile
+import time
+
+from inputs import ROOT, atomic_json, clone, digest, packed, read_json, scope
+from incremental import save as save_driver_job
+from sdk_cache import ImportStore
+from store import tree, stream_hash
+
+
+def fingerprints(graph, products):
+    """Bind every action to the ordered inputs it reads and to the transitive keys of its producers."""
+    spec = {**graph.targets, **graph.project.entries}
+    deps = {n: v.dependencies for n, v in graph.targets.items()}
+    deps.update(graph.entry)
+    used = {}
+    external = graph.packages.pins
+    direct = {}
+    source_set = set()
+    for name, node in spec.items():
+        if getattr(node, "package", None) in external:
+            direct[name] = ["pin", node.package, external[node.package],
+                            [str(p.relative_to(node.base)) for p in node.sources]]
+            continue
+        files = []
+        for path in node.sources:
+            relative = str(path.relative_to(ROOT))
+            if path.suffix == ".swift":
+                source_set.add(relative)
+            files.append((relative, products.files[relative]))
+        direct[name] = ["files", files]
+    other = {n: d for n, d in products.files.items() if n not in source_set}
+    base = [scope(), products.compiler, sorted(external.items())]
+    common = digest(packed([base, other]))
+    assets = digest(packed([base, products.target, other, sorted(graph.targets)]))
+    for name in graphlib.TopologicalSorter(deps).static_order():
+        context = assets if name in graph.entry else common
+        used[name] = digest(packed([name, context, direct[name], [(k, used[k]) for k in deps[name]]]))
+    recipes = {n: digest(packed([n, common, assets, sources, list(deps[n])])) for n, sources in direct.items()}
+    return assets, common, used, recipes
+
+
+def validate(directory, key, kind):
+    receipt = directory / "receipt.json"
+    files = directory / "files"
+    if any(p.is_symlink() for p in (directory, receipt, files)):
+        raise ValueError(f"Unexpected symlink in {kind} cache")
+    record = read_json(receipt)
+    if (record["key"] != key or record["kind"] != kind or
+            tree(files, parallel=kind == "assets") != record["files"]):
+        raise ValueError(f"Damaged {kind} cache entry {key}")
+    return files, record
+
+
+class Units:
+    def __init__(self, build, products):
+        self.build = build
+        self.products = products
+        self.args = build.args
+        self.local = build.tool.state / "units"
+        self.readers = [self.local]
+        if self.args.shared:
+            self.readers.append(self.args.shared.resolve() / "units")
+        self.asset_key, self.common, self.keys, self.direct = fingerprints(build.graph, products)
+        self.exports = {}
+        self.restored = {}
+        self.linked = {}
+        self.saved_links = {}
+        self.driver_jobs = {}
+        self.unchanged_imports = set()
+        self.cutoff = (not self.args.rebuild and not build.tool.release
+                       and build.tool.destination == "simulator" and (self.local / "lookup").is_dir())
+        self.imports = None
+        self.hits = set()
+        self.asset_hit = False
+        self.lookup = 0.0
+
+    def candidate(self, key, kind):
+        if not self.args.rebuild:
+            for root in self.readers:
+                path = root / kind / key
+                if path.exists() or path.is_symlink():
+                    return validate(path, key, kind)
+        return None
+
+    def restore_assets(self):
+        start = time.monotonic()
+        found = self.candidate(self.asset_key, "assets")
+        if not found:
+            return False
+        files, record = found
+        build = self.build
+        clone(files, build.inputs)
+        for name, node in {**build.graph.targets, **build.graph.project.entries}.items():
+            build.tasks[name] = []
+            if getattr(node, "language", None) == "binary":
+                continue
+            generated = []
+            for f in record["extras"][name]:
+                path = build.generated / name / f
+                if f not in {"GeneratedAssetSymbols.swift", "resource_bundle_accessor.swift",
+                             "resource_bundle_accessor.m"} or not path.is_file():
+                    raise ValueError("Unexpected cached source")
+                generated.append(path)
+            build.sources[name] = node.sources + generated
+        self.asset_hit = True
+        self.lookup += time.monotonic() - start
+        return True
+
+    def pieces(self, name, compiler):
+        parts = {path.name: path for path in compiler.objects[name].values()}
+        if name in compiler.modules:
+            parts["interface.swiftmodule"] = compiler.imports / (name + ".swiftmodule")
+        if name in compiler.headers:
+            parts["header.h"] = compiler.maps[name].parent / (name + "-Swift.h")
+        return parts
+
+    def restore(self, name, compiler, previous=None, check=None):
+        source = self.candidate(previous or self.keys[name], "modules")
+        if not source:
+            return None
+        files, record = source
+        if check is not None and record.get("imports") != check:
+            raise ValueError(f"Import cache mismatch for {name}")
+        parts = self.pieces(name, compiler)
+        if record.get("module") != name or set(parts) != set(record["files"]):
+            raise ValueError(f"Unexpected module outputs for {name}")
+        for part, path in parts.items():
+            if not part.endswith(".o"):
+                clone(files / part, path)
+        # Link from the immutable store only after checking every part, including the interface.
+        compiler.objects[name] = {s: files / o.name for s, o in compiler.objects[name].items()}
+        self.restored[name] = previous or self.keys[name]
+        return name
+
+    def restore_link(self, name, spec):
+        # A restored module can have been selected by its interface alias.
+        # Bind the linker to the exact producer chosen, in file-list order.
+        path = self.build.app / spec["binary"]
+        if not spec["extension"] or self.build.tool.destination != "simulator":
+            self.linked[name] = None
+            return False
+        inputs = [(n, self.restored.get(n, self.keys[n])) for n in spec["units"]]
+        key = digest(packed(["extension", self.asset_key, spec, inputs]))
+        if all(n in self.hits for n in spec["units"]):
+            found = self.candidate(key, "links")
+            if found:
+                folder, record = found
+                if record["name"] != name or set(record["files"]) != {"image"}:
+                    raise ValueError("Invalid extension image")
+                clone(folder / "image", path)
+                self.saved_links[name] = key
+                return True
+        self.linked[name] = (key, path)
+        return False
+
+    def save_link(self, name, key, path):
+        def pack(folder):
+            folder.mkdir()
+            clone(path, folder / "image")
+            return {"name": name}
+        self.write("links", key, pack)
+
+    def load(self, compiler):
+        start = time.monotonic()
+        with ThreadPoolExecutor(8) as pool:
+            results = pool.map(lambda name: self.restore(name, compiler), compiler.objects)
+            self.hits = {name for name in results if name}
+        self.lookup += time.monotonic() - start
+
+    def finish_interface(self, name, compiler):
+        """Only propagate a changed import when its *actual* compiler inputs differ."""
+        exported = self.keys[name]
+        if name in compiler.modules:
+            module = compiler.imports / (name + ".swiftmodule")
+            header = compiler.maps[name].parent / (name + "-Swift.h") if name in compiler.headers else None
+            exported = digest(packed([stream_hash(module), stream_hash(header) if header else None]))
+        self.exports[name] = exported
+
+    def import_key(self, name, compiler):
+        imports = [(n, self.exports[n]) for n in compiler.closure[name]]
+        return digest(packed(["import-v1", self.direct[name], imports]))
+
+    def check_imports(self, name, compiler):
+        """An unchanged client may be reused after an upstream source edit.
+
+        The closure includes transitive imports in search order, generated compatibility
+        headers, and conservative full input keys for binary and non-Swift producers.
+        """
+        key = self.import_key(name, compiler)
+        index = self.local / "lookup" / (key + ".json")
+        if index.is_symlink() or index.parent.is_symlink():
+            raise ValueError("Invalid import cache path")
+        if not index.exists():
+            return
+        candidate = read_json(index)
+        if not isinstance(candidate, str) or not re.fullmatch("[0-9a-f]{64}", candidate):
+            raise ValueError("Invalid import cache key")
+        if self.restore(name, compiler, candidate, key):
+            self.hits.add(name)
+            self.unchanged_imports.add(name)
+
+    def start_imports(self, compiler):
+        if not compiler.objects.keys() - self.hits or self.args.cold_pcm:
+            return
+        # Compatibility headers may depend on Swift declarations. Include their producer keys.
+        headers = {k: self.keys[k] for k in compiler.headers}
+        context = ["native", self.common, headers]
+        self.imports = ImportStore(self.build.tool.state, context, self.args.shared)
+        flags = self.imports.open(self.build.cache, populate=not self.hits, reuse=not self.args.rebuild)
+        if self.imports.offered and not self.imports.in_place:
+            # A binary framework's textual interface otherwise gets recompiled under each
+            # new framework search path, bringing along a second set of system imports.
+            names = {row["moduleName"] for row in read_json(self.build.map)}
+            binary = {n for n, t in compiler.nodes.items() if t.language == "binary"}
+            for path in sorted(self.build.cache.glob("*.swiftmodule")):
+                name = path.stem.rsplit("-", 1)[0]
+                if name in binary:
+                    if name in names:
+                        raise ValueError(f"Ambiguous precompiled framework: {name}")
+                    names.add(name)
+                    # Keep transient paths out of the serialized SDK map.
+                    clone(path, compiler.imports / (name + ".swiftmodule"))
+        for cmd in compiler.commands.values():
+            cmd.extend(flags)
+
+    def write(self, kind, key, populate):
+        root = self.local / kind
+        root.mkdir(parents=True, exist_ok=True)
+        dest = root / key
+        if dest.exists() or dest.is_symlink():
+            validate(dest, key, kind)
+            return
+        with tempfile.TemporaryDirectory(dir=root, prefix="write-") as directory:
+            stage = Path(directory) / "entry"
+            stage.mkdir()
+            files = stage / "files"
+            more = populate(files)
+            atomic_json(stage / "receipt.json", dict(kind=kind, key=key, files=tree(files, parallel=kind == "assets"),
+                                                      **more))
+            stage.rename(dest)
+
+    def save_assets(self):
+        def pack(folder):
+            clone(self.build.inputs, folder)
+            extras = {n: [f.name for f in sources if self.build.generated in f.parents]
+                      for n, sources in self.build.sources.items()}
+            return {"extras": extras}
+        self.write("assets", self.asset_key, pack)
+
+    def save_module(self, name, compiler):
+        def pack(folder):
+            folder.mkdir()
+            for part, source in self.pieces(name, compiler).items():
+                clone(source, folder / part)
+            return {"module": name, "imports": alias}
+        alias = self.import_key(name, compiler)
+        self.write("modules", self.keys[name], pack)
+        if not self.build.tool.release and self.build.tool.destination == "simulator":
+            directory = self.local / "lookup"
+            if directory.is_symlink():
+                raise ValueError("Invalid import index")
+            directory.mkdir(exist_ok=True)
+            atomic_json(directory / (alias + ".json"), self.keys[name])
+
+    def publish(self, compiler):
+        start = time.monotonic()
+        # All actions are finished. Recheck source inputs before publishing any artifact.
+        self.products.unchanged()
+        pending = sorted(compiler.objects.keys() - self.hits)
+        with ThreadPoolExecutor(8) as pool:
+            driver = {k: pool.submit(save_driver_job, job) for k, job in self.driver_jobs.items()}
+            import_task = pool.submit(self.imports.finish) if self.imports else None
+            tasks = [] if self.asset_hit else [pool.submit(self.save_assets)]
+            tasks.extend(pool.submit(self.save_module, name, compiler) for name in pending)
+            tasks.extend(pool.submit(self.save_link, name, *link) for name, link in self.linked.items() if link)
+            for task in tasks:
+                task.result()
+        return {"incremental": {k: task.result() for k, task in driver.items()},
+                "imports": import_task.result() if import_task else {"used": False},
+                "asset_hit": self.asset_hit, "reused": len(self.hits), "unchanged_imports": sorted(self.unchanged_imports), "compiled_units": pending,
+                "relinked": sorted(self.linked), "reused_links": sorted(self.saved_links),
+                "unit_lookup": self.lookup, "unit_save": time.monotonic() - start}

@@ -1,0 +1,142 @@
+"""Build one selected product without invoking a second build system."""
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+import time
+
+from inputs import PLATFORMS, atomic_json
+from native_cache import Products, covered
+from native_packages import Graph, Manifests
+from native_project import Project, read_project
+from native_tools import Tools, layout_options
+from project import CONFIG, ROOT, TARGETS, configure
+from publish import publish
+from store import exclusive
+from workspace import transaction
+
+
+def check_profile():
+    try:
+        subprocess.run(["/usr/bin/false"])
+    except PermissionError:
+        subprocess.run(["/usr/bin/true"], check=True)
+        return
+    raise ValueError("The build service exclusion profile is inactive")
+
+
+def select(args, version):
+    if args.config:
+        configure(json.loads(args.config.read_bytes()))
+        if CONFIG["project"] != args.project.stem:
+            raise ValueError("Configured project name differs from -project")
+        names = [n for n, t in TARGETS.items() if t["scheme"] == args.scheme] if args.scheme else ["app"]
+        if len(names) != 1 or names[0] not in TARGETS:
+            raise ValueError("Choose a configured app scheme")
+        args.target = names[0]
+        return None
+
+    document = read_project(args.project)
+    objects = document["objects"]
+    ids = objects[document["rootObject"]]["targets"]
+    apps = {objects[k]["name"]: k for k in ids if objects[k].get("productType", "").endswith(".application")}
+    if args.scheme:
+        apps = {k: v for k, v in apps.items() if k == args.scheme}
+    if len(apps) != 1:
+        raise ValueError("Use -scheme with the name of a single app target")
+    (name, main), = apps.items()
+    entries = [name]
+    for dependency in objects[main].get("dependencies", []):
+        entries.append(objects[objects[dependency]["target"]]["name"])
+    args.target = "app"
+    configure({"project": args.project.stem, "inputs": [args.project.name], "targets": {
+        "app": {"scheme": name, "product": name, "entry": entries, "inputs": []}
+    }})
+    project = Project(args.target, version, destination=args.destination, configuration=args.configuration)
+    files = {project.dir, *project.input_paths, *project.packages.values()}
+    for entry in project.entries.values():
+        files.update(entry.sources)
+        files.update(entry.resources)
+        if entry.settings.get("INFOPLIST_FILE"):
+            files.add(ROOT / entry.settings["INFOPLIST_FILE"])
+    roots = {p.relative_to(ROOT).parts[0] for p in files}
+    if ".build" in roots or ".git" in roots:
+        raise ValueError("Keep all inputs outside build state and version control metadata")
+    CONFIG["inputs"] = sorted(roots)
+    return project
+
+
+def compile_product(args, state):
+    started = time.monotonic()
+    tool = Tools(state, args.destination, args.configuration)
+    selected = select(args, tool.version)
+    tool.layout_options = layout_options(CONFIG, args.destination, args.configuration)
+    # The resolved target and root inventory are part of every artifact key.
+    from inputs import digest, packed
+    tool.info["project"] = digest(packed(CONFIG))
+    products = None if args.plan else Products(state, args.target, tool.info, packages=args.packages, config=args.config)
+    if products:
+        args.products = products
+        tool.mirror = products.compiler['mirror']
+        hit = products.lookup()
+        if hit:
+            atomic_json(state / "events.json", [])
+            return hit
+    project = selected or Project(args.target, tool.version, destination=args.destination,
+                                  configuration=args.configuration)
+    mirror = args.packages
+    if mirror is None:
+        mirror = state / "offline"
+        (mirror / "checkouts").mkdir(parents=True, exist_ok=True)
+    packages = Manifests(tool, state, mirror)
+    packages.read(project)
+    graph = Graph(project, packages)
+    data = dict(entries={key: len(edges) for key, edges in graph.entry.items()},
+                packages=len(packages.docs), evaluated=packages.loaded, modules=len(graph.targets),
+                plan=time.monotonic() - started)
+    try:
+        if args.plan:
+            data["dependencies"] = {n: node.dependencies for n, node in graph.targets.items()}
+            data["dependencies"].update(graph.entry)
+            return data
+        from native_build import assemble
+        covered(graph, products.files, args.target)
+        with transaction(state) as work:
+            data.update(assemble(tool, graph, args, products))
+            product = Path(data["product"])
+            if product.parent != work:
+                raise ValueError("Unexpected work directory")
+            data.update(products.publish(product, data))
+        return data
+    finally:
+        atomic_json(state / "events.json", sorted(tool.events, key=lambda x: x["start"]))
+
+
+def build(args):
+    args.shared, args.rebuild, args.cold_pcm = None, False, False
+    cache = args.data / "Rapid.noindex"
+    if cache.is_symlink():
+        raise ValueError("Invalid cache directory")
+    cache.mkdir(mode=0o700, exist_ok=True)
+
+    def run(state):
+        report = compile_product(args, state)
+        report.update(destination=args.destination, configuration=args.configuration,
+                      build_service="denied", cold=args.cold)
+        if not args.plan:
+            source = Path(report["product"])
+            folder = args.configuration + "-" + PLATFORMS[args.destination].lower()
+            report["product"] = str(publish(args.data, source, folder, report["key"]))
+            if not args.cold:
+                from recent import write_receipt
+                write_receipt(args, args.products.compiler, args.products.files, report)
+        return report
+
+    with exclusive(cache / "build.lock"):
+        if args.cold:
+            with tempfile.TemporaryDirectory(dir=cache, prefix="cold-") as fresh:
+                return run(Path(fresh))
+        return run(cache)

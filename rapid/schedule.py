@@ -1,0 +1,146 @@
+"""Schedule module interfaces and object code on independent dependency edges."""
+from __future__ import annotations
+
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from dataclasses import dataclass
+from functools import partial
+from graphlib import TopologicalSorter
+from heapq import heappop, heappush
+from pathlib import Path
+
+from batches import partition
+from incremental import configured as incremental_modules, compile_objects
+from project import CONFIG, ROOT
+
+
+@dataclass(frozen=True)
+class Job:
+    requires: tuple
+    perform: object
+    weight: int = 1
+
+
+def schedule(jobs, capacity):
+    """Prefer actions that unlock the longest remaining chain. Never exceed the job limit."""
+    deps = {k: job.requires for k, job in jobs.items()}
+    order = tuple(TopologicalSorter(deps).static_order())
+    if len(order) != len(jobs):
+        raise ValueError("Missing build dependency")
+    cost = {k: jobs[k].weight for k in order}
+    for key in reversed(order):
+        for parent in deps[key]:
+            cost[parent] = max(cost[parent], cost[key] + jobs[parent].weight)
+    queue = TopologicalSorter(deps)
+    queue.prepare()
+    ready, pending = [], {}
+    with ThreadPoolExecutor(capacity) as pool:
+        try:
+            while queue.is_active():
+                for key in queue.get_ready():
+                    heappush(ready, (-cost[key], key))
+                while ready and len(pending) < capacity:
+                    _, key = heappop(ready)
+                    pending[pool.submit(jobs[key].perform)] = key
+                finished, _ = wait(pending, return_when=FIRST_COMPLETED)
+                for task in finished:
+                    task.result()
+                    queue.done(pending.pop(task))
+        except BaseException:
+            for task in pending:
+                task.cancel()
+            raise
+
+
+def warm_sdk(compiler, name):
+    """Load framework imports while package interfaces are still being emitted."""
+    flags = compiler.commands[name].copy()
+    source = compiler.root / name / "Imports.swift"
+    source.write_text("import Foundation\nimport SwiftUI\nimport UIKit\n")
+    flags[flags.index("-c")] = "-typecheck"
+    flags[flags.index("{sources}")] = str(source)
+    flags[flags.index("-module-name") + 1] = "ImportProbe"
+    compiler.tool.run(name + ".imports", flags, source.with_suffix(".log"))
+
+
+def compile_jobs(compiler):
+    """Clients read imported interfaces. Object emission only needs the same imports."""
+    graph = {n: t.dependencies for n, t in compiler.nodes.items()}
+    graph.update(compiler.graph.entry)
+    hits = compiler.build.units.hits
+    incremental = incremental_modules(compiler)
+    configured = CONFIG.get("batches", {})
+    weights = {}
+    for path, weight in CONFIG.get("sourceWeights", {}).items():
+        if (not path or Path(path).is_absolute() or ".." in Path(path).parts
+                or type(weight) is not int or not 1 <= weight <= 1000):
+            raise ValueError("Invalid relative source weight")
+        weights[str(ROOT / path)] = weight
+    result = {}
+
+    def cost(sources):
+        # Generated sources might still be in flight. Account for ordinary files
+        # without putting resource generation on the scheduling path.
+        total = 0
+        for path in sources:
+            if compiler.build.generated in Path(path).parents:
+                total += 4096
+            else:
+                total += (Path(path).stat().st_size + 1800) * weights.get(path, 1)
+        return total
+
+    def inputs(name):
+        for generated in compiler.build.tasks[name][:1]:
+            generated.result()
+
+    def emit(name, files, part, count):
+        if name in hits:
+            return
+        inputs(name)
+        if files is None:
+            files = partition(list(compiler.objects[name]), count, weights)[part]
+        compiler.frontend(name, files, part)
+
+    def clang(name, source, output):
+        if name in hits:
+            return
+        inputs(name)
+        compiler.c_compile(name, source, output)
+
+    for name, upstream in graph.items():
+        imports = tuple(("interface", n) for n in upstream)
+        if (name in compiler.objects and name not in hits and imports and compiler.build.units.cutoff):
+            result["lookup", name] = Job(imports, partial(compiler.build.units.check_imports, name, compiler))
+            imports = (("lookup", name),)
+        interface = 1
+        if name in compiler.modules and name not in hits:
+            interface = 24 + cost(compiler.objects[name]) // 60000
+        result["interface", name] = Job(imports, partial(compiler.interface, name), interface)
+        if name in hits or name not in compiler.objects:
+            continue
+        imports_cache = compiler.build.units.imports
+        if (name in compiler.entries and imports and compiler.build.args.jobs > 2
+                and not hits and not (imports_cache and imports_cache.offered)):
+            result["imports", name] = Job((), partial(warm_sdk, compiler, name))
+        sources = compiler.objects[name]
+        if not sources:
+            raise ValueError(f"No sources to compile in {name}")
+        if name in compiler.clang:
+            for i, (source, output) in enumerate(sources.items()):
+                result["object", name, i] = Job(imports, partial(clang, name, source, output))
+        else:
+            count = 1 if compiler.tool.release else configured.get(name, min(6, (len(sources) + 23) // 24))
+            if type(count) is not int or not 1 <= count <= 64:
+                raise ValueError(f"Invalid batch count in {name}")
+            count = min(len(sources), count)
+            if name in incremental:
+                width = min(count, compiler.build.args.jobs)
+                weight = 24 + cost(sources) // (12000 * width) + len(sources) * 6 // width
+                result["object", name, 0] = Job(imports, partial(compile_objects, compiler, name, width), weight)
+                continue
+            groups = partition(list(sources), count, weights) if count > 1 and not compiler.build.tasks[name] else None
+            for i in range(count):
+                files = groups[i] if groups else None
+                size = cost(files) if files else cost(sources) // count
+                weight = 10 + min(85, size // 12000)
+                result["object", name, i] = Job(imports, partial(emit, name, files, i, count), weight)
+    return result

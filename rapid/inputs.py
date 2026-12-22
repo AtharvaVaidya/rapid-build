@@ -1,0 +1,139 @@
+"""Identity of a build, independent of Git state and mtimes."""
+from __future__ import annotations
+
+import ctypes
+import errno
+import hashlib
+import json
+import os
+from pathlib import Path
+import platform
+import plistlib
+import shutil
+import subprocess
+import tempfile
+
+from project import CONFIG, TARGETS, ROOT
+from recent import IGNORED
+
+HERE = Path(__file__).resolve().parent
+FLAGS = [
+    "ARCHS=arm64", "CODE_SIGNING_ALLOWED=NO", "ENABLE_PREVIEWS=NO",
+    "COMPILER_INDEX_STORE_ENABLE=NO", "DEBUG_INFORMATION_FORMAT=",
+    "SWIFT_SERIALIZE_DEBUGGING_OPTIONS=NO", "ENABLE_APP_INTENTS_METADATA_GENERATION=NO",
+    "SWIFT_EMIT_LOC_STRINGS=NO", "ONLY_ACTIVE_ARCH=YES",
+]
+LAYOUT = 3
+
+
+def digest(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def packed(value) -> bytes:
+    return json.dumps(value, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode()
+
+
+PLATFORMS = {"simulator": "iPhoneSimulator", "device": "iPhoneOS"}
+CONFIGURATIONS = ("Debug", "Release")
+
+
+def toolchain(destination="simulator", configuration="Debug") -> dict:
+    if platform.machine() != "arm64":
+        raise RuntimeError("The build requires an arm64 host")
+    path = os.environ.get("DEVELOPER_DIR") or subprocess.check_output(["xcode-select", "-p"], text=True).strip()
+    developer = Path(path).resolve()
+    if developer.suffix == ".app":
+        developer /= "Contents/Developer"
+    if destination not in PLATFORMS or configuration not in CONFIGURATIONS:
+        raise ValueError("Unknown destination or configuration")
+    family = PLATFORMS[destination]
+    sdk = (developer / f"Platforms/{family}.platform/Developer/SDKs/{family}.sdk").resolve()
+    version = plistlib.loads((developer.parent / "version.plist").read_bytes())
+    swift = developer / "Toolchains/XcodeDefault.xctoolchain/usr/bin/swift-frontend"
+    if os.environ.get("TOOLCHAINS") or os.environ.get("XCODE_XCCONFIG_FILE"):
+        raise RuntimeError("Custom compiler and build setting overrides require the normal build")
+    return {
+        "layout": LAYOUT, "project": digest(packed(CONFIG)), "arch": platform.machine(), "developer": str(developer),
+        "build": version["ProductBuildVersion"], "sdk": str(sdk),
+        "destination": destination, "configuration": configuration,
+        "system_build": plistlib.loads(Path("/System/Library/CoreServices/SystemVersion.plist").read_bytes())["ProductBuildVersion"],
+        "sdk_build": plistlib.loads((sdk / "System/Library/CoreServices/SystemVersion.plist").read_bytes())["ProductBuildVersion"],
+        "version": version["CFBundleShortVersionString"],
+        "sdk_settings": digest((sdk / "SDKSettings.plist").read_bytes()),
+        "swift": [swift.stat().st_size, swift.stat().st_mtime_ns], "flags": FLAGS,
+    }
+
+
+def walk(path: Path):
+    with os.scandir(path) as items:
+        for item in items:
+            if item.name in IGNORED:
+                continue
+            if item.is_symlink():
+                raise ValueError(f"Unsupported symlink in build inputs: {item.path}")
+            if item.is_dir():
+                yield from walk(Path(item.path))
+            elif item.is_file():
+                yield item.path
+
+
+def inventory(target: str, root: Path = ROOT) -> dict[str, str]:
+    roots = [*CONFIG["inputs"], *TARGETS[target]["inputs"]]
+    files = {}
+    prefix = len(str(root)) + 1
+    for folder in roots:
+        path = root / folder
+        if path.is_symlink():
+            raise ValueError(f"Unsupported symlink in build inputs: {path}")
+        for name in ([str(path)] if path.is_file() else walk(path)):
+            with open(name, "rb") as stream:
+                files[name[prefix:]] = digest(stream.read())
+    return files
+
+
+def scope(root=ROOT):
+    if CONFIG.get("canonicalSources"):
+        return "virtual-v1"
+    return str(root)
+
+
+def identity(inputs: dict, target: str, compiler: dict) -> str:
+    return digest(packed([target, compiler, inputs, scope()]))
+
+
+def clone(source: Path, destination: Path):
+    if destination.exists() or destination.is_symlink():
+        raise FileExistsError(destination)
+    if platform.system() == "Darwin":
+        # Clone a directory in a single filesystem operation, preserving independent file identities.
+        native = ctypes.CDLL(None, use_errno=True).clonefile
+        native.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_int]
+        native.restype = ctypes.c_int
+        if native(os.fsencode(source), os.fsencode(destination), 1) == 0:
+            return
+        failure = ctypes.get_errno()
+        if failure not in (errno.EXDEV, errno.ENOTSUP, errno.EINVAL):
+            raise OSError(failure, os.strerror(failure), str(source))
+    if source.is_dir():
+        shutil.copytree(source, destination, symlinks=True)
+    else:
+        shutil.copy2(source, destination, follow_symlinks=False)
+
+
+def read_json(file: Path):
+    return json.loads(file.read_bytes())
+
+
+def atomic_json(file: Path, value):
+    atomic_bytes(file, packed(value))
+
+
+def atomic_bytes(file: Path, data: bytes):
+    fd, staged = tempfile.mkstemp(dir=file.parent, prefix="." + file.name + "-")
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(data)
+        os.replace(staged, file)
+    finally:
+        Path(staged).unlink(missing_ok=True)

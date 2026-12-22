@@ -1,0 +1,132 @@
+"""Compile and invalidate a real package-backed app in a disposable directory."""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+import unittest
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def files(folder):
+    return {str(p.relative_to(folder)): (p.stat().st_mode, hashlib.sha256(p.read_bytes()).hexdigest())
+            for p in folder.rglob("*") if p.is_file()}
+
+
+class ProjectTests(unittest.TestCase):
+    def setUp(self):
+        sandbox = tempfile.TemporaryDirectory(prefix="rapid-test-")
+        self.addCleanup(sandbox.cleanup)
+        self.work = Path(sandbox.name).resolve()
+        self.project = self.work / "Counter"
+        self.data = self.work / "derived"
+        shutil.copytree(ROOT / "Examples/Counter", self.project, ignore=shutil.ignore_patterns("*.xcodeproj", ".build"))
+        for name in ("home", "temp"):
+            (self.work / name).mkdir()
+        self.env = dict(os.environ, HOME=str(self.work / "home"), CFFIXED_USER_HOME=str(self.work / "home"),
+                        TMPDIR=str(self.work / "temp") + "/")
+        subprocess.run(["xcodegen", "generate"], cwd=self.project, env=self.env,
+                       check=True, stdout=subprocess.DEVNULL)
+        self.folder = self.project / "Library/Sources/Components"
+        self.title = self.folder / "Title.swift"
+
+    def build(self, *, cold=False, expect_failure=False, configured=True, flags=()):
+        data = self.data if not cold else Path(tempfile.mkdtemp(dir=self.work))
+        command = [ROOT / "bin/rapid", "build", "-project", "Counter.xcodeproj", "-scheme", "Counter",
+                   "-derivedDataPath", data, "-jobs", "4", "--json"]
+        if configured:
+            command.extend(["--config", "rapid.json"])
+        command.extend(flags)
+        if cold:
+            command.append("--cold")
+        result = subprocess.run(command, cwd=self.project, env=self.env, capture_output=True, text=True)
+        if expect_failure:
+            self.assertNotEqual(result.returncode, 0)
+            return result.stderr
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return json.loads(result.stdout)
+
+    def assert_matches_clean(self, report):
+        control = self.build(cold=True)
+        self.assertTrue(control["cold"])
+        self.assertEqual(control["reused"], 0)
+        self.assertEqual(files(Path(report["product"])), files(Path(control["product"])))
+
+    def test_edits_keep_matching_the_clean_product(self):
+        first = self.build()
+        self.assertEqual(self.build()["cache"], "local")
+        old = files(Path(first["product"]))
+        for label in ("Count", "Tally"):
+            meta = self.title.stat()
+            self.title.write_text('func title() -> String {\n    "' + label + '"\n}\n')
+            self.assertEqual(self.title.stat().st_size, meta.st_size)
+            os.utime(self.title, ns=(meta.st_atime_ns, meta.st_mtime_ns))
+            edited = self.build()
+            self.assertEqual(edited["incremental"]["Components"]["compiled"], 1, edited)
+            self.assertEqual(edited["relinked"], ["Counter"])
+            self.assertEqual(edited["compiled_units"], ["Components"])
+            current = files(Path(edited["product"]))
+            self.assertNotEqual(current["Counter"], old["Counter"])
+            old = current
+            self.assert_matches_clean(edited)
+            self.assertEqual(self.build()["cache"], "local")
+        # An existing caller now relies on a new default argument.
+        self.title.write_text('func title(_ value: String = "Totals") -> String { value }\n')
+        updated = self.build()
+        self.assertIn("Components", updated["compiled_units"])
+        self.assert_matches_clean(updated)
+        self.title.rename(self.folder / "Heading.swift")
+        renamed = self.build()
+        self.assertEqual(renamed["cache"], "miss")
+        self.assert_matches_clean(renamed)
+
+    def test_package_changes_cannot_hit_even_with_restored_mtime(self):
+        mirror = self.work / "mirror"
+        checkout = mirror / "checkouts/Lib"
+        binary = mirror / "artifacts/Lib/Lib.xcframework/Lib"
+        checkout.mkdir(parents=True)
+        binary.parent.mkdir(parents=True)
+        (checkout / ".gitignore").write_text("generated.h\n")
+        inputs = [checkout / "File.swift", checkout / "generated.h", binary]
+        for path in inputs:
+            path.write_bytes(b"before")
+        flags = ["--packages=" + str(mirror), "--config=rapid.json"]
+        first = self.build(flags=flags)
+        self.assertEqual(self.build(flags=flags)["cache"], "local")
+        for path in inputs:
+            stamp = path.stat()
+            path.write_bytes(b"marked")
+            os.utime(path, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+            edited = self.build(flags=flags)
+            self.assertEqual(edited["cache"], "miss", str(path))
+            self.assertNotEqual(edited["key"], first["key"])
+            self.assertIn("Components", edited["compiled_units"])
+            first = edited
+        (self.project / "rapid.json").write_text("{}")
+        self.build(flags=flags, expect_failure=True)
+
+    def test_failed_build_leaves_published_app_alone(self):
+        product = Path(self.build()["product"])
+        expected = files(product)
+        self.title.write_text("func title(\n")
+        self.assertIn("diagnostics", self.build(expect_failure=True))
+        self.assertEqual(files(product), expected)
+        self.assertFalse((self.data / "Rapid.noindex/txn-active").exists())
+        self.title.write_text('func title() -> String { "Repaired" }\n')
+        edited = self.build()
+        self.assertEqual(edited["incremental"]["Components"]["compiled"], 1)
+        self.assert_matches_clean(edited)
+
+    def test_automatic_project_discovery(self):
+        first = self.build(configured=False)
+        self.assertEqual(first["source_count"], 5)
+        self.assertEqual(self.build(configured=False)["cache"], "local")
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

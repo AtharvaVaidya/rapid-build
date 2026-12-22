@@ -1,0 +1,94 @@
+"""Produce an unsigned executable directly from the resolved source graph."""
+from __future__ import annotations
+
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+import stat
+
+from inputs import clone, digest, packed
+from native_assets import Resources, copy
+from native_compile import Compiler
+from native_embedded import runtime_modes
+from native_units import Units
+from project import TARGETS
+from store import stream_hash
+
+
+class Assembly:
+    def __init__(self, tool, graph, args):
+        self.tool, self.graph, self.args = tool, graph, args
+        self.root = tool.state / "txn-active"
+        self.output = self.root / "out"
+        self.inputs = self.root / "inputs"
+        self.products = self.inputs / "products"
+        self.generated = self.inputs / "sources"
+        self.template = self.products / (TARGETS[args.target]["product"] + ".app")
+        self.app = self.root / self.template.name
+        self.map = self.root / "sdk.json"
+        self.cache = self.root / "pcm"
+        self.sources, self.tasks = {}, {}
+        self.output.mkdir()
+        tool.sdk_modules(self.map)
+        self.resources = Resources(tool, graph, self.generated, self.products)
+
+    def stage(self, pool, *, archives=True):
+        self.generated.mkdir(parents=True)
+        self.template.mkdir(parents=True)
+        for n, node in self.graph.targets.items():
+            if node.language == "binary":
+                self.tasks[n] = [pool.submit(self.resources.binary, node, self.template)]
+                continue
+            extra, self.tasks[n] = self.resources.package(node, pool, archives=archives)
+            self.sources[n] = node.sources + extra
+        for name, entry in self.graph.project.entries.items():
+            extra, self.tasks[name] = self.resources.entry(entry, self.template, pool, archives=archives)
+            self.sources[name] = entry.sources + extra
+
+    def bundles(self):
+        for tasks in self.tasks.values():
+            for task in tasks:
+                task.result()
+        if not self.units.asset_hit:
+            for name, entry in self.graph.project.entries.items():
+                for lib in self.graph.entry[name]:
+                    node = self.graph.targets[lib]
+                    if node.resources:
+                        bundle = node.bundle + ".bundle"
+                        copy(self.products / bundle, self.template / entry.path / bundle)
+            runtime_modes(self.template)
+        clone(self.template, self.app)
+
+
+def executable_stamp(bundle, compiler, expected):
+    """Use the same ordered executable stamps as a checked rebuild."""
+    stamps = {}
+    for name in compiler.entries:
+        relative = compiler.link_spec(name)["binary"]
+        image = bundle / relative
+        if (Path(relative).is_absolute() or bundle not in image.parents or image.resolve(strict=True) != image
+                or not image.is_file() or relative in stamps or image.stat().st_nlink != 1):
+            raise ValueError("Invalid linked executable")
+        stamps[relative] = [stat.S_IMODE(image.stat().st_mode), stream_hash(image)]
+    actual = digest(packed(stamps))
+    if not stamps or (expected is not None and actual != expected):
+        raise ValueError(f"Linked executables differ from control, measured {actual}")
+    return actual
+
+
+def assemble(tool, graph, args, products):
+    build = Assembly(tool, graph, args)
+    build.units = Units(build, products)
+    with ThreadPoolExecutor(6) as pool:
+        if not build.units.restore_assets():
+            build.stage(pool)
+        compiler = Compiler(build)
+        build.units.load(compiler)
+        build.units.start_imports(compiler)
+        compiler.execute()
+    expected = getattr(args, "expect_links", None)
+    evidence = {}
+    if compiler.primary_modules or expected is not None:
+        evidence = dict(link_digest=executable_stamp(build.app, compiler, expected),
+                        primary_modules=sorted(compiler.primary_modules))
+    result = build.units.publish(compiler)
+    return dict(product=str(build.app), source_count=sum(len(v) for v in build.sources.values()), **result, **evidence)

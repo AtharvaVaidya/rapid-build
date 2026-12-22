@@ -1,0 +1,8 @@
+#!/bin/sh
+set -eu
+umask 077
+tool=$(dirname "$0")/..
+if [ -x "$tool/.build/recent" ]; then
+    "$tool/.build/recent" "$tool/rapid" "$@" && exit 0
+fi
+exec /usr/bin/python3 -ISB "$tool/rapid/boot.py" "$@"

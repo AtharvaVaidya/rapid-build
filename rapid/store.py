@@ -1,0 +1,145 @@
+"""Sealed, immutable simulator products. Only publish after validating every input."""
+from __future__ import annotations
+
+from concurrent.futures import ThreadPoolExecutor
+import contextlib
+import fcntl
+import hashlib
+import json
+import subprocess
+import os
+from pathlib import Path
+import plistlib
+import stat
+
+from project import CONFIG
+from inputs import ROOT, digest
+from project import TARGETS
+
+
+def checked_dir(path):
+    resolved = Path(path).expanduser().resolve()
+    if resolved == ROOT or (ROOT in resolved.parents and ROOT / ".build" not in resolved.parents):
+        raise ValueError("Keep build state in .build/ or a dedicated directory outside the source checkout")
+    resolved.mkdir(parents=True, exist_ok=True, mode=0o700)
+    return resolved
+
+
+@contextlib.contextmanager
+def exclusive(path):
+    fd = os.open(path, os.O_WRONLY | os.O_NOFOLLOW | os.O_CREAT | os.O_NONBLOCK, 0o600)
+    with os.fdopen(fd, "w") as lock:
+        meta = os.fstat(lock.fileno())
+        if not stat.S_ISREG(meta.st_mode) or meta.st_uid != os.getuid() or meta.st_nlink != 1:
+            raise ValueError("Invalid build lock")
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
+
+
+def stream_hash(path):
+    # Sequential reads avoid a page fault per mapped page on a newly cloned bundle.
+    result = hashlib.sha256()
+    with path.open("rb") as stream:
+        while data := stream.read(1024 * 1024):
+            result.update(data)
+    return result.hexdigest()
+
+
+BLOCK = 1024 * 1024
+
+
+def hash_piece(file, size, offset):
+    length = min(BLOCK, size - offset)
+    fd = os.open(file, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    try:
+        meta = os.fstat(fd)
+        if not stat.S_ISREG(meta.st_mode) or meta.st_size != size:
+            raise ValueError(f"Changed file during verification: {file}")
+        chunk = os.pread(fd, length, offset)
+        if len(chunk) != length:
+            raise ValueError(f"Incomplete read of {file}")
+        return digest(chunk)
+    finally:
+        os.close(fd)
+
+
+def product_hashes(large, files):
+    """Verify each byte. For large files, preserve both the size and the order of the blocks."""
+    with ThreadPoolExecutor(10) as workers:
+        pending = {}
+        for size, key, mode, file in large:
+            pending[key] = [workers.submit(hash_piece, file, size, pos) for pos in range(0, size, BLOCK)]
+        for size, key, mode, _ in large:
+            blocks = [job.result() for job in pending[key]]
+            value = blocks[0] if len(blocks) == 1 else {"size": size, "blocks": blocks}
+            files[key] = [mode, value]
+
+
+def tree(bundle, parallel=False, *, chunked=False):
+    files = {}
+    large = []
+    if not bundle.is_dir() or bundle.is_symlink():
+        raise ValueError(f"Not an app bundle: {bundle}")
+    for folder, dirs, names in os.walk(bundle, onerror=raise_error):
+        for name in dirs + names:
+            file = Path(folder) / name
+            info = file.lstat()
+            mode = info.st_mode
+            if stat.S_ISDIR(mode):
+                continue
+            if not stat.S_ISREG(mode):
+                raise ValueError(f"Expected regular file in simulator product: {file}")
+            key = str(file.relative_to(bundle))
+            if info.st_size >= 512 * 1024:
+                large.append((info.st_size, key, stat.S_IMODE(mode), file))
+            else:
+                files[key] = [stat.S_IMODE(mode), digest(file.read_bytes())]
+    if large:
+        large.sort(reverse=True)
+        if chunked:
+            product_hashes(large, files)
+        elif parallel:
+            with ThreadPoolExecutor(5) as workers:
+                for (_, key, mode, _), value in zip(large, workers.map(stream_hash, [p for _, _, _, p in large])):
+                    files[key] = [mode, value]
+        else:
+            for _, key, mode, file in large:
+                files[key] = [mode, stream_hash(file)]
+    return files
+
+
+def contents(bundle, *, chunked=True):
+    helper = Path(__file__).resolve().parents[1] / ".build/recent"
+    if chunked and helper.is_file():
+        try:
+            files = json.loads(subprocess.check_output([helper, "--contents", bundle]))
+        except subprocess.CalledProcessError as exc:
+            raise ValueError(f"Invalid product contents: {bundle}") from exc
+    else:
+        files = tree(bundle, parallel=True, chunked=chunked)
+    if "Info.plist" not in files or bundle.stem not in files:
+        raise ValueError("Incomplete simulator product")
+    return files
+
+
+def raise_error(error):
+    raise error
+
+
+def rebase(bundle):
+    info = bundle / "Info.plist"
+    data = plistlib.loads(info.read_bytes())
+    key = CONFIG.get("sourceKey")
+    if key and key in data and data[key] != str(ROOT):
+        data[key] = str(ROOT)
+        info.write_bytes(plistlib.dumps(data, fmt=plistlib.FMT_BINARY))
+
+
+class Store:
+    def __init__(self, directory, target):
+        self.root = checked_dir(directory) / target
+        self.root.mkdir(exist_ok=True)
+        self.products = self.root / "products"
+        self.products.mkdir(exist_ok=True)
+        self.target = target
+        self.app = TARGETS[target]["product"] + ".app"

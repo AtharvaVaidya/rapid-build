@@ -1,0 +1,92 @@
+"""The package shortcut must agree with the full content verifier after each edit."""
+import mmap
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "rapid"))
+
+from native_cache import mirror_stamp
+
+
+class PackageTests(unittest.TestCase):
+    def setUp(self):
+        sandbox = tempfile.TemporaryDirectory()
+        self.addCleanup(sandbox.cleanup)
+        self.root = Path(sandbox.name).resolve()
+        self.state = self.root / "state"
+        self.state.mkdir()
+        self.mirror = self.root / "mirror"
+        repo = self.mirror / "checkouts/Package"
+        repo.mkdir(parents=True)
+        (repo / ".gitignore").write_text("generated.h\n")
+        self.file = repo / "generated.h"
+        self.file.write_bytes(b"original")
+        self.image = self.mirror / "artifacts/library/Library.xcframework/arm64/Library"
+        self.image.parent.mkdir(parents=True)
+        self.image.write_bytes(b"a" * (2**20 + 16))
+        self.link = repo / "alias.h"
+        self.link.symlink_to(self.file.name)
+
+    def verify(self):
+        actual, _ = mirror_stamp(self.mirror, self.state)
+        expected = subprocess.check_output([ROOT / ".build/recent", "--mirror", self.mirror], text=True).strip()
+        self.assertEqual(actual, expected)
+        return actual
+
+    def test_ignored_file_and_binary_in_place(self):
+        original = self.verify()
+        self.assertEqual(self.verify(), original)
+        for item in self.file, self.image:
+            st = item.stat()
+            with item.open("r+b") as stream:
+                stream.seek(-1, os.SEEK_END)
+                stream.write(b"!")
+                stream.flush()
+                os.utime(item, ns=(st.st_atime_ns, st.st_mtime_ns))
+                current = self.verify()
+            self.assertNotEqual(original, current)
+            original = current
+
+    def test_writable_mapping_and_atomic_replacement(self):
+        before = self.verify()
+        with self.image.open("r+b") as stream, mmap.mmap(stream.fileno(), 0, access=mmap.ACCESS_WRITE) as data:
+            data[2**20] = 19
+            changed = self.verify()
+            self.assertNotEqual(changed, before)
+            data[2**20] = 71
+            self.assertNotEqual(changed, self.verify())
+        before = self.verify()
+        other = self.file.with_name("new")
+        other.write_bytes(b"modified")
+        st = self.file.stat()
+        os.utime(other, ns=(st.st_atime_ns, st.st_mtime_ns))
+        os.replace(other, self.file)
+        self.assertNotEqual(self.verify(), before)
+
+    def test_membership_mode_and_link_target(self):
+        before = self.verify()
+        self.image.chmod(self.image.stat().st_mode ^ 0o100)
+        changed = self.verify()
+        self.assertNotEqual(before, changed)
+        self.link.unlink()
+        self.link.symlink_to(".gitignore")
+        before = self.verify()
+        self.assertNotEqual(before, changed)
+        self.image.rename(self.image.parent / "other")
+        self.assertNotEqual(before, self.verify())
+        self.link.unlink()
+        self.link.symlink_to(self.state)
+        with self.assertRaisesRegex(ValueError, "Package inputs"):
+            mirror_stamp(self.mirror, self.state)
+
+    def test_corrupt_generation_record_forces_content_read(self):
+        before = self.verify()
+        (self.state / "mirror.json").write_bytes(b"{")
+        self.assertEqual(self.verify(), before)
+        self.file.write_bytes(b"modified")
+        self.assertNotEqual(self.verify(), before)

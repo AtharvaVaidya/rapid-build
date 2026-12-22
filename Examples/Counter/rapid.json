@@ -1,0 +1,26 @@
+{
+  "project": "Counter",
+  "package": "Library",
+  "inputs": [
+    "Counter.xcodeproj",
+    "Library"
+  ],
+  "targets": {
+    "app": {
+      "scheme": "Counter",
+      "product": "Counter",
+      "entry": [
+        "Counter"
+      ],
+      "inputs": [
+        "App"
+      ]
+    }
+  },
+  "batches": {
+    "Components": 2
+  },
+  "incremental": [
+    "Components"
+  ]
+}

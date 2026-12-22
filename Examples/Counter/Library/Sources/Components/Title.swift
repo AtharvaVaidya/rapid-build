@@ -1,0 +1,3 @@
+func title() -> String {
+    "Total"
+}

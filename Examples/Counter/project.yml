@@ -1,0 +1,32 @@
+name: Counter
+options:
+  deploymentTarget:
+    iOS: "26.0"
+packages:
+  Library:
+    path: Library
+targets:
+  Counter:
+    type: application
+    platform: iOS
+    sources: [App]
+    dependencies:
+      - package: Library
+        product: Components
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: dev.sample.Counter
+        PRODUCT_NAME: Counter
+        PRODUCT_MODULE_NAME: Counter
+        SWIFT_VERSION: "6.0"
+        SWIFT_DEFAULT_ACTOR_ISOLATION: MainActor
+        GENERATE_INFOPLIST_FILE: YES
+        ENABLE_DEBUG_DYLIB: NO
+        LD_RUNPATH_SEARCH_PATHS: "@executable_path/Frameworks"
+schemes:
+  Counter:
+    build:
+      targets:
+        Counter: all
+    run:
+      config: Debug

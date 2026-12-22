@@ -1,0 +1,329 @@
+import CryptoKit
+import Darwin
+import Foundation
+
+/// A hit verifies the last invocation and both copies of the product. A miss runs the planner.
+private struct Request: Decodable {
+    let directory, project, root, data, developer, driver: String
+    let config, packages: String?
+    let args: [String]
+}
+
+private struct FileStamp: Decodable {
+    struct Chunks: Decodable {
+        let size: Int64
+        let blocks: [String]
+        static let width: Int64 = 1 << 20
+    }
+    let mode: UInt16
+    let digest: String?
+    let chunks: Chunks?
+
+    init(from decoder: Decoder) throws {
+        var parts = try decoder.unkeyedContainer()
+        mode = try parts.decode(UInt16.self)
+        if let value = try? parts.decode(String.self) {
+            digest = value
+            chunks = nil
+        } else {
+            digest = nil
+            chunks = try parts.decode(Chunks.self)
+        }
+        guard parts.isAtEnd else { throw Miss() }
+    }
+}
+
+private struct Report: Codable {
+    let product, key, target, destination, configuration: String
+    let source_count: Int
+    let entries: [String: Int]
+    var cache: String?
+    var compiled_units: [String]?
+    var cold: Bool?
+    var build_service: String?
+    var total: Double?
+}
+
+private struct Proof: Decodable {
+    let request: Request
+    let roots: [String]
+    let files, driver, pinned: [String: String]
+    let product, tool, selected: String
+    let mirror, generation: String?
+    let swift: [Int64]
+    let contents: [String: FileStamp]
+    let report: Report
+}
+
+struct Miss: Error {}
+private let fs = FileManager.default
+private let digits = Array("0123456789abcdef".utf8)
+
+func checksum(_ data: Data) -> String {
+    hexString(SHA256.hash(data: data))
+}
+
+func hexString<Bytes: Sequence>(_ data: Bytes) -> String where Bytes.Element == UInt8 {
+    var bytes = [UInt8]()
+    bytes.reserveCapacity(64)
+    for byte in data {
+        bytes.append(digits[Int(byte >> 4)])
+        bytes.append(digits[Int(byte & 15)])
+    }
+    return String(decoding: bytes, as: UTF8.self)
+}
+
+private func digest(_ path: String) throws -> String {
+    try checksum(Data(contentsOf: URL(fileURLWithPath: path)))
+}
+
+func resolved(_ path: String) throws -> String {
+    guard let ptr = realpath(path, nil) else { throw Miss() }
+    defer { free(ptr) }
+    return String(cString: ptr)
+}
+
+private func selectedDeveloper() throws -> String {
+    if let path = ProcessInfo.processInfo.environment["DEVELOPER_DIR"], !path.isEmpty {
+        return try resolved(path)
+    }
+    let tool = Process()
+    let pipe = Pipe()
+    let done = DispatchSemaphore(value: 0)
+    tool.executableURL = URL(fileURLWithPath: "/usr/bin/xcode-select")
+    tool.arguments = ["-p"]
+    tool.standardOutput = pipe
+    tool.terminationHandler = { _ in done.signal() }
+    try tool.run()
+    let data = pipe.fileHandleForReading.readDataToEndOfFile()
+    done.wait()
+    guard tool.terminationStatus == 0 else { throw Miss() }
+    return String(decoding: data, as: UTF8.self).trimmingCharacters(in: .newlines)
+}
+
+private func verifyFiles(_ map: [String: String]) throws {
+    for (path, expected) in map {
+        guard try digest(path) == expected else { throw Miss() }
+    }
+}
+
+private struct Read {
+    let path: String
+    let size: Int64
+    let mode: UInt16?
+    let start: Int64
+    let length: Int
+    let expected: String
+
+    func verify() throws {
+        let fd = open(path, O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC)
+        guard fd >= 0 else { throw Miss() }
+        defer { close(fd) }
+        var meta = stat()
+        guard fstat(fd, &meta) == 0, meta.st_mode & S_IFMT == S_IFREG,
+              meta.st_size == size, mode == nil || meta.st_mode & 0o7777 == mode else { throw Miss() }
+        var data = Data(count: length)
+        if length > 0 {
+            let actual = data.withUnsafeMutableBytes { pread(fd, $0.baseAddress, length, start) }
+            guard actual == length else { throw Miss() }
+        }
+        guard checksum(data) == expected else { throw Miss() }
+    }
+}
+
+private final class Verdict: @unchecked Sendable {
+    private var failed = false
+    private let lock = NSLock()
+
+    func reject() {
+        lock.lock()
+        failed = true
+        lock.unlock()
+    }
+
+    func requireSuccess() throws {
+        lock.lock()
+        defer { lock.unlock() }
+        if failed { throw Miss() }
+    }
+}
+
+private func verifyContents(_ reads: [Read]) throws {
+    let result = Verdict()
+    DispatchQueue.concurrentPerform(iterations: reads.count) { i in
+        do {
+            try reads[i].verify()
+        } catch {
+            result.reject()
+        }
+    }
+    try result.requireSuccess()
+}
+
+private func verifyTree(_ base: String, roots: [String], input: [String: String]? = nil,
+                        bundle: [String: FileStamp]? = nil) throws {
+    let ignored: Set<String> = [".git", ".build", ".swiftpm", "xcuserdata", ".DS_Store"]
+    var seen: Set<String> = []
+    var reads: [Read] = []
+    func visit(_ relative: String) throws {
+        let path = relative.isEmpty ? base : base + "/" + relative
+        var metadata = stat()
+        guard lstat(path, &metadata) == 0 else { throw Miss() }
+        switch metadata.st_mode & S_IFMT {
+        case S_IFDIR:
+            guard let dir = opendir(path) else { throw Miss() }
+            defer { closedir(dir) }
+            while true {
+                errno = 0
+                guard let entry = readdir(dir) else {
+                    if errno != 0 { throw Miss() }
+                    break
+                }
+                let child = withUnsafeBytes(of: &entry.pointee.d_name) {
+                    String(decoding: $0.prefix(Int(entry.pointee.d_namlen)), as: UTF8.self)
+                }
+                if child == "." || child == ".." || (input != nil && ignored.contains(child)) { continue }
+                try visit(relative.isEmpty ? child : relative + "/" + child)
+            }
+        case S_IFREG:
+            let stamp = bundle?[relative]
+            let size = metadata.st_size
+            if let expected = input?[relative] ?? stamp?.digest {
+                reads.append(Read(path: path, size: size, mode: stamp?.mode, start: 0,
+                                  length: Int(size), expected: expected))
+            } else if let chunks = stamp?.chunks {
+                let width = FileStamp.Chunks.width
+                guard chunks.size == size, size > width,
+                      chunks.blocks.count == (size - 1) / width + 1 else { throw Miss() }
+                for (index, expected) in chunks.blocks.enumerated() {
+                    let start = Int64(index) * width
+                    reads.append(Read(path: path, size: size, mode: stamp?.mode, start: start,
+                                      length: Int(min(width, size - start)), expected: expected))
+                }
+            } else {
+                throw Miss()
+            }
+            seen.insert(relative)
+        default:
+            throw Miss()
+        }
+    }
+    for root in roots {
+        let path = root.isEmpty ? base : base + "/" + root
+        guard try resolved(path) == path else { throw Miss() }
+        try visit(root)
+    }
+    guard seen.count == (input?.count ?? bundle?.count) else { throw Miss() }
+    try verifyContents(reads)
+}
+
+private func verify(_ args: [String], driver: String) throws -> Report {
+    func value(_ keys: String...) throws -> String? {
+        for i in args.indices.reversed() {
+            let parts = args[i].split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false)
+            guard let key = parts.first, keys.contains(String(key)) else { continue }
+            guard parts.count == 2 || i + 1 < args.count else { throw Miss() }
+            let path = parts.count == 2 ? String(parts[1]) : args[i + 1]
+            return try resolved((path as NSString).expandingTildeInPath)
+        }
+        return nil
+    }
+    let env = ProcessInfo.processInfo.environment
+    guard !args.contains("--cold"), !args.contains("plan"),
+          env["TOOLCHAINS", default: ""].isEmpty, env["XCODE_XCCONFIG_FILE", default: ""].isEmpty else {
+        throw Miss()
+    }
+    let project: String
+    let cwd = fs.currentDirectoryPath
+    if let path = try value("-project") {
+        project = path
+    } else {
+        let choices = try fs.contentsOfDirectory(atPath: cwd).filter { $0.hasSuffix(".xcodeproj") }
+        guard choices.count == 1 else { throw Miss() }
+        project = try resolved(choices[0])
+    }
+    let root = (project as NSString).deletingLastPathComponent
+    let data = try value("-derivedDataPath") ?? root + "/.build/rapid"
+    let cache = data + "/Rapid.noindex"
+    guard try resolved(cache) == cache else { throw Miss() }
+    let fd = open(cache + "/build.lock", O_RDONLY | O_NONBLOCK | O_NOFOLLOW)
+    guard fd >= 0 else { throw Miss() }
+    defer { close(fd) }
+    guard flock(fd, LOCK_SH) == 0 else { throw Miss() }
+    let bytes = try Data(contentsOf: URL(fileURLWithPath: cache + "/recent.json"))
+    let seal = try JSONDecoder().decode(String.self, from: Data(contentsOf: URL(fileURLWithPath: cache + "/recent.sha256")))
+    guard checksum(bytes) == seal else { throw Miss() }
+    let p = try JSONDecoder().decode(Proof.self, from: bytes)
+    let req = p.request
+    guard req.args == args, req.directory == cwd, req.project == project, req.root == root,
+          req.data == data, req.driver == driver, req.developer == env["DEVELOPER_DIR", default: ""],
+          try req.config == value("--config"), try req.packages == value("--packages", "-clonedSourcePackagesDirPath"),
+          try p.selected == selectedDeveloper() else { throw Miss() }
+    var compiler = stat()
+    guard stat(p.tool, &compiler) == 0,
+          p.swift == [compiler.st_size, Int64(compiler.st_mtimespec.tv_sec) * 1_000_000_000
+                        + Int64(compiler.st_mtimespec.tv_nsec)] else { throw Miss() }
+    let sources = try fs.contentsOfDirectory(atPath: driver).filter { $0.hasSuffix(".py") }
+    guard sources.allSatisfy({ p.driver[driver + "/" + $0] != nil }) else { throw Miss() }
+    try verifyFiles(p.driver)
+    try verifyFiles(p.pinned)
+    try verifyTree(root, roots: p.roots, input: p.files)
+    func checkMirror() throws {
+        if let mirror = req.packages {
+            guard let stamp = p.mirror else { throw Miss() }
+            if let hint = p.generation {
+                guard mirrorGeneration(mirror) == hint else { throw Miss() }
+            } else {
+                guard try mirrorFingerprint(mirror) == stamp else { throw Miss() }
+            }
+        } else if p.mirror != nil { throw Miss() }
+    }
+    try checkMirror()
+    try verifyTree(p.product, roots: [""], bundle: p.contents)
+    try verifyTree(p.report.product, roots: [""], bundle: p.contents)
+    try verifyTree(root, roots: p.roots, input: p.files)
+    try verifyFiles(p.pinned)
+    try checkMirror()
+    return p.report
+}
+
+@main
+private struct Recent {
+    static func main() {
+        do {
+            if CommandLine.arguments.count == 3 && CommandLine.arguments[1] == "--mirror" {
+                print(try mirrorFingerprint(CommandLine.arguments[2]))
+                return
+            }
+            if CommandLine.arguments.count == 3 && CommandLine.arguments[1] == "--contents" {
+                FileHandle.standardOutput.write(try productContents(CommandLine.arguments[2]))
+                return
+            }
+            if CommandLine.arguments.count == 5 && CommandLine.arguments[1] == "--mirror-identity" {
+                let args = CommandLine.arguments
+                let (stamp, generation) = try mirrorIdentity(args[2], hint: args[3], previous: args[4])
+                print(generation ?? "-", stamp)
+                return
+            }
+            let start = DispatchTime.now()
+            guard CommandLine.arguments.count >= 2 else { throw Miss() }
+            let args = Array(CommandLine.arguments.dropFirst(2))
+            var report = try verify(args, driver: resolved(CommandLine.arguments[1]))
+            report.total = Double(DispatchTime.now().uptimeNanoseconds - start.uptimeNanoseconds) / 1e9
+            report.cache = "local"
+            report.cold = false
+            report.build_service = "unused"
+            report.compiled_units = []
+            if args.contains("--json") {
+                let encoder = JSONEncoder()
+                encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
+                print(String(decoding: try encoder.encode(report), as: UTF8.self))
+            } else {
+                print(report.product)
+                fputs(String(format: "%.3fs  0 units compiled  product cache local\n", report.total!), stderr)
+            }
+        } catch {
+            exit(4)
+        }
+    }
+}

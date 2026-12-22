@@ -1,0 +1,45 @@
+# Rapid
+
+Build an unsigned arm64 iOS app from a project and its pinned packages. Rapid reads the target graph, schedules compilation and resource work, links each executable and prints the path to the finished bundle.
+
+This is an experimental build driver for a subset of projects. It uses the installed Swift compiler, resource tools and linker. Its main use today is local simulator development.
+
+## Try the example
+
+Use an arm64 Mac with the developer toolchain, an iOS Simulator SDK, Python 3.9 or later and the `xcodegen` command for the example. Run these commands from the repository root.
+
+```sh
+make
+(cd Examples/Counter && xcodegen generate)
+bin/rapid build -project Examples/Counter/Counter.xcodeproj \
+  -scheme Counter --config Examples/Counter/rapid.json --json
+```
+
+Edit `Examples/Counter/Library/Sources/Components/Title.swift` and run the build again. The JSON lists which modules compiled and which executables were relinked. Add `--cold` for an independent build in an empty work directory. Use `make verify` to exercise the example in a temporary checkout.
+
+## Build a project
+
+```sh
+bin/rapid plan -project /path/to/App.xcodeproj -scheme App --packages /path/to/packages
+bin/rapid build -project /path/to/App.xcodeproj -scheme App --packages /path/to/packages \
+  -derivedDataPath /path/to/private-output -configuration Debug -sdk iphonesimulator --json
+```
+
+- Pick the app target by name. Custom layouts can use a [project description](Examples/Counter/rapid.json). Include all source, resource and configuration roots. Use a dedicated output directory outside the source tree or under its `.build` directory.
+- Omit `--packages` for local dependencies. For remote dependencies, supply an offline directory with `checkouts/` matching the resolved revisions and extracted binary frameworks under `artifacts/`. Checkouts and binaries must come from a trusted source. Fingerprinting detects changes and cannot establish provenance.
+- `-jobs N` controls the scheduler. By default the driver recompiles a changed Swift module as a unit. The optional `incremental` list enables isolated primary file jobs for named package modules in simulator Debug builds. The compiler may schedule affected files in addition to those edited.
+- `--cold` bypasses all earlier project products, module outputs and generated imports. It still uses the installed SDK, existing packages and normal filesystem caches. Build timing excludes installing the app and displaying the first frame.
+
+## Boundaries
+
+Use projects with Swift app targets, ordinary package targets, supported framework dependencies and standard resources. Project settings support is partial. In particular, custom build phases, package plugins, user-defined macro targets, custom package traits and dependency overrides can require the full development toolchain. Package manifests must describe a stable graph from their declared inputs.
+
+Rapid generates neither signing credentials nor a distributable archive. The device build path produces unsigned output only. Debug symbols, indexing, previews and intent metadata extraction are outside this driver's build contract. Confirm your app's resources, extensions and behavior against an independent build before relying on it.
+
+## Cache behavior
+
+The default output directory is `.build/rapid` under the project. It contains local compiler state and a separately published app. Repeated builds validate the inputs, cached app and installed copy in the products directory. Unmanaged products and edits to a published app stop publication. A failed compilation keeps diagnostics under `Rapid.noindex/diagnostics`.
+
+A changed source can stop recompilation at a module boundary if the compiler emits the same importable interface and generated headers. Extension links may be reused when every input in the ordered link closure matches. Every build starts with a disposable work directory at a stable path. A lock protects compiler records that refer to it.
+
+Keep the output directory private. Anyone who controls a local build cache can supply executable code. Build only trusted checkouts.

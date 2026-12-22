@@ -1,0 +1,153 @@
+"""Incremental object emission within a module, using the toolchain's dependency records."""
+from __future__ import annotations
+
+from pathlib import Path
+import tempfile
+import time
+
+from inputs import atomic_json, clone, digest, packed, read_json
+from project import CONFIG
+from publish import exchange
+from store import stream_hash, tree
+
+
+def configured(compiler):
+    modules = CONFIG.get("incremental", [])
+    if compiler.tool.release or compiler.tool.destination != "simulator":
+        return set()
+    if (not isinstance(modules, list) or set(modules) - compiler.modules.keys()
+            or set(modules) & compiler.primary_modules):
+        raise ValueError("Expected names of regular Swift modules for incremental compilation")
+    return set(modules)
+
+
+def options(compiler, name):
+    """Translate the shared frontend recipe to the driver options with the same meaning."""
+    cwd = compiler.build.root
+    args = iter(map(str, compiler.commands[name][1:]))
+    flags = []
+    # The driver derives these for the selected SDK and target.
+    derived = {"-target-sdk-version", "-target-sdk-name", "-in-process-plugin-server-path", "-Xllvm"}
+    while arg := next(args, None):
+        if arg in ("-frontend", "-c", "{sources}", "-enable-objc-interop", "-disable-clang-spi"):
+            continue
+        if arg in derived:
+            next(args)
+        elif arg == "-no-serialize-debugging-options":
+            flags.extend(["-Xfrontend", arg])
+        elif arg == "-explicit-swift-module-map-file":
+            flags.extend(["-Xfrontend", arg, "-Xfrontend", next(args)])
+        elif arg == "-vfsoverlay":
+            path = next(args)
+            if Path(path).name != "files.json":
+                flags.extend([arg, path])
+        else:
+            flags.append(arg)
+    flags = [f.replace(str(cwd) + "/", "") for f in flags]
+    return flags
+
+
+def inputs(compiler, name):
+    cwd = compiler.build.root
+    mapping, prefixes, versions = {}, {}, {}
+    for path, output in compiler.objects[name].items():
+        p = Path(path)
+        label = str(p.relative_to(cwd)) if cwd in p.parents else path
+        relative = output.relative_to(cwd)
+        mapping[label] = {"object": str(relative),
+                          "swift-dependencies": str(relative.with_suffix(".swiftdeps"))}
+        versions[label] = stream_hash(p)
+        if path in compiler.names[name]:
+            parent = str(Path(label).parent)
+            alias = str(Path(compiler.names[name][path]).parent)
+            if prefixes.setdefault(parent, alias) != alias:
+                raise ValueError("Conflicting source mappings")
+    return mapping, prefixes, versions
+
+
+def read(seed, key, folder, versions, mapping):
+    if seed.is_symlink() or seed.parent.is_symlink():
+        raise ValueError("Unexpected symlink in compiler state")
+    if not seed.is_dir():
+        return
+    receipt = seed / "metadata.json"
+    if receipt.is_symlink():
+        raise ValueError("Unexpected incremental receipt")
+    record = read_json(receipt)
+    files = seed / "files"
+    if (record["key"] != key or set(record["versions"]) != set(versions)
+            or tree(files) != record["files"] or record["seal"] != seal(record)):
+        raise ValueError("Compiler state failed verification")
+    for child in files.iterdir():
+        clone(child, folder / child.name)
+    for source, current in versions.items():
+        if record["versions"][source] != current:
+            # Source timestamps can be restored by a checkout. A changed input must
+            # have its object rebuilt even if its size and timestamp were preserved.
+            (folder / Path(mapping[source]["object"]).name).unlink()
+
+
+def driver_options(count):
+    # A co-primary caller can embed its callee's concrete opaque result type.
+    # Only isolated primaries are safe to replace independently across edits.
+    return ["-c", "-incremental", "-enable-incremental-file-hashing", "-verify-incremental-dependencies",
+            "-driver-show-job-lifecycle", "-disable-batch-mode", "-j", str(count)]
+
+
+def compiled_count(log):
+    return sum(line.startswith(b"remark: Finished Compiling ") for line in log.read_bytes().splitlines())
+
+
+def compile_objects(compiler, name, count):
+    units = compiler.build.units
+    if name in units.hits:
+        return
+    for task in compiler.build.tasks[name][:1]:
+        task.result()
+    cwd = compiler.build.root
+    folder = compiler.root / name
+    relative = folder.relative_to(cwd)
+    mapping, prefixes, versions = inputs(compiler, name)
+    upstream = [(n, units.exports[n]) for n in compiler.closure[name]]
+    key = digest(packed(["driver-v2", str(cwd), name, units.common, units.asset_key, upstream, mapping, prefixes]))
+    seed = compiler.tool.state / "incremental" / key
+    start = time.monotonic()
+    if not units.args.rebuild:
+        read(seed, key, folder, versions, mapping)
+    master = {"swift-dependencies": str(relative / "build.swiftdeps")}
+    atomic_json(folder / "map.json", {"": master, **mapping})
+    flags = options(compiler, name)
+    for path, alias in prefixes.items():
+        flags += ["-file-prefix-map", path + "=" + alias]
+    cmd = [compiler.tool.bin / "swiftc", *driver_options(count), "-output-file-map", relative / "map.json",
+           *flags, *mapping]
+    compiler.tool.run(name + ".incremental", cmd, folder / "driver.log", cwd=cwd)
+    written = compiled_count(folder / "driver.log")
+    units.driver_jobs[name] = (seed, key, folder, versions, written, time.monotonic() - start)
+
+
+def seal(record):
+    return digest(packed([record["key"], record["versions"], record["files"]]))
+
+
+def save(job):
+    seed, key, folder, versions, written, duration = job
+    seed.parent.mkdir(exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=seed.parent, prefix="stage-") as scratch:
+        stage = Path(scratch) / "entry"
+        stage.mkdir()
+        files = stage / "files"
+        files.mkdir()
+        for path in folder.iterdir():
+            if path.suffix in (".swiftdeps", ".priors", ".o", ".swiftmodule~", ".swiftdeps~"):
+                if not path.is_file() or path.is_symlink():
+                    raise ValueError("Invalid compiler output")
+                clone(path, files / path.name)
+        record = {"files": tree(files), "key": key, "versions": versions}
+        record["seal"] = seal(record)
+        atomic_json(stage / "metadata.json", record)
+        if seed.exists():
+            exchange(stage, seed)
+        else:
+            stage.rename(seed)
+    return {"inputs": len(versions), "compiled": written, "seconds": duration}
