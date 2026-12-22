@@ -141,6 +141,32 @@ class ProjectTests(unittest.TestCase):
         self.assertIn("changed outside", self.build(flags=["--repair"], expect_failure=True))
         self.assertEqual((app / "Counter").read_bytes(), b"user edit")
 
+    def test_single_group_has_one_frontend_and_checked_outputs(self):
+        settings = self.project / "rapid.json"
+        config = json.loads(settings.read_bytes())
+        config["incremental"] = []
+        config["batches"]["Components"] = 1
+        settings.write_text(json.dumps(config))
+        first = self.build()
+        events = self.data / "Rapid.noindex/entries/events.json"
+
+        def compiles():
+            return [e["job"] for e in json.loads(events.read_bytes())
+                    if e["job"].startswith("Components.")]
+
+        self.assertEqual(compiles(), ["Components.0"])
+        initial = files(Path(first["product"]))
+        self.title.write_text('func title() -> String { "Changed" }\n')
+        updated = self.build()
+        self.assertEqual(compiles(), ["Components.0"])
+        self.assertNotEqual(initial["Counter"], files(Path(updated["product"]))["Counter"])
+        self.assert_matches_clean(updated)
+        self.assertEqual(self.build()["cache"], "local")
+        self.title.write_text('func title(_ n: Int = 7) -> String { "Changed \\(n)" }\n')
+        changed_api = self.build()
+        self.assertEqual(compiles(), ["Components.0"])
+        self.assert_matches_clean(changed_api)
+
     def test_automatic_project_discovery(self):
         first = self.build(configured=False)
         self.assertEqual(first["source_count"], 5)

@@ -190,10 +190,12 @@ class Compiler:
                                         generated=self.build.generated)
         return cmd + overlay, aliases
 
-    def frontend(self, name, files=None, part="module"):
+    def frontend(self, name, files=None, part="module", *, emit_module=False):
         cmd = self.commands[name].copy()
         whole = (files is not None and len(files) == len(self.objects[name])
                  and name not in self.primary_modules)
+        if emit_module and (not whole or name not in self.modules or name in self.headers):
+            raise ValueError("Combined module emission requires all sources and no generated header")
         primary = set(files) if files and not whole else set()
         if name in self.primary_modules and files is not None:
             ordered = [source for source in self.objects[name] if source in primary]
@@ -215,6 +217,8 @@ class Compiler:
         else:
             if whole:
                 cmd += ["-whole-module-optimization", "-num-threads", "3"]
+            if emit_module:
+                cmd += ["-emit-module-path", self.imports / (name + ".swiftmodule")]
             listing = self.root / name / (str(part) + ".list")
             listing.write_text("".join(str(self.objects[name][s]) + "\n" for s in files))
             cmd += ["-output-filelist", listing]

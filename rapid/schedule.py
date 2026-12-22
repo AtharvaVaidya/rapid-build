@@ -100,6 +100,13 @@ def compile_jobs(compiler):
             files = partition(list(compiler.objects[name]), count, weights)[part]
         compiler.frontend(name, files, part)
 
+    def emit_module_and_objects(name):
+        # A lookup may have restored this job's outputs while we waited for dependencies.
+        if name not in hits:
+            inputs(name)
+            compiler.frontend(name, list(compiler.objects[name]), 0, emit_module=True)
+        compiler.build.units.finish_interface(name, compiler)
+
     def clang(name, source, output):
         if name in hits:
             return
@@ -136,6 +143,11 @@ def compile_jobs(compiler):
                 width = min(count, compiler.build.args.jobs)
                 weight = 24 + cost(sources) // (12000 * width) + len(sources) * 6 // width
                 result["object", name, 0] = Job(imports, partial(compile_objects, compiler, name, width), weight)
+                continue
+            if (count == 1 and name in compiler.modules and name not in compiler.headers
+                    and name not in compiler.primary_modules and not compiler.tool.release
+                    and compiler.tool.destination == "simulator"):
+                result["interface", name] = Job(imports, partial(emit_module_and_objects, name), interface + 8)
                 continue
             groups = partition(list(sources), count, weights) if count > 1 and not compiler.build.tasks[name] else None
             for i in range(count):
