@@ -30,7 +30,12 @@ static const attrgroup_t fields = ATTR_CMN_RETURNED_ATTRS | ATTR_CMN_NAME |
     ATTR_CMN_DEVID | ATTR_CMN_OBJTYPE | ATTR_CMN_CRTIME | ATTR_CMN_MODTIME |
     ATTR_CMN_CHGTIME | ATTR_CMN_ACCESSMASK | ATTR_CMN_GEN_COUNT | ATTR_CMN_FILEID;
 
-static int visit(int, dev_t, unsigned, CC_SHA256_CTX *);
+static int visit(int, dev_t, unsigned, int, CC_SHA256_CTX *);
+
+int source_ignored(const char *name) {
+    return !strcmp(name, ".git") || !strcmp(name, ".build") || !strcmp(name, ".swiftpm") ||
+           !strcmp(name, "xcuserdata") || !strcmp(name, ".DS_Store");
+}
 
 typedef struct {
     const char *name;
@@ -42,6 +47,7 @@ typedef struct {
     int parent;
     dev_t volume;
     unsigned depth;
+    int source;
     Branch *children;
 } Batch;
 
@@ -53,7 +59,7 @@ static void scan_branch(void *context, size_t index) {
     if (child < 0) return;
     CC_SHA256_CTX digest;
     CC_SHA256_Init(&digest);
-    int accepted = visit(child, batch->volume, batch->depth + 1, &digest);
+    int accepted = visit(child, batch->volume, batch->depth + 1, batch->source, &digest);
     if (!close(child) && accepted) branch->valid = CC_SHA256_Final(branch->digest, &digest);
 }
 
@@ -67,7 +73,7 @@ static int hash_branches(Batch *batch, size_t count, CC_SHA256_CTX *hash) {
     return 1;
 }
 
-static int visit(int fd, dev_t volume, unsigned depth, CC_SHA256_CTX *hash) {
+static int visit(int fd, dev_t volume, unsigned depth, int source, CC_SHA256_CTX *hash) {
     if (depth > 128) return 0;
     struct attrlist list = {
         .bitmapcount = ATTR_BIT_MAP_COUNT, .commonattr = fields, .fileattr = ATTR_FILE_DATALENGTH
@@ -82,7 +88,7 @@ static int visit(int fd, dev_t volume, unsigned depth, CC_SHA256_CTX *hash) {
     const int parallel = depth == 2;
     Branch *branches = parallel ? malloc(width * sizeof(Branch)) : NULL;
     if (parallel && !branches) { free(bytes); return 0; }
-    Batch batch = {fd, volume, depth, branches};
+    Batch batch = {fd, volume, depth, source, branches};
     CC_SHA256_CTX children;
     if (parallel) CC_SHA256_Init(&children);
     for (;;) {
@@ -109,8 +115,9 @@ static int visit(int fd, dev_t volume, unsigned depth, CC_SHA256_CTX *hash) {
             if (name[length - 1] || memchr(name, 0, length - 1) || memchr(name, '/', length) ||
                 !strcmp(name, ".") || !strcmp(name, "..")) goto invalid;
             position += row->length;
-            if (depth == 0 && strcmp(name, "checkouts") && strcmp(name, "artifacts")) continue;
-            if (depth == 0 && row->type != VDIR) goto invalid;
+            if (source && source_ignored(name)) continue;
+            if (!source && depth == 0 && strcmp(name, "checkouts") && strcmp(name, "artifacts")) continue;
+            if (!source && depth == 0 && row->type != VDIR) goto invalid;
             CC_SHA256_Update(hash, &depth, sizeof(depth));
             CC_SHA256_Update(hash, name, (CC_LONG)length);
             CC_SHA256_Update(hash, &row->device, (CC_LONG)(fixed - offsetof(Entry, device)));
@@ -125,7 +132,7 @@ static int visit(int fd, dev_t volume, unsigned depth, CC_SHA256_CTX *hash) {
                 }
                 int child = openat(fd, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
                 if (child < 0) goto invalid;
-                int accepted = visit(child, volume, depth + 1, hash);
+                int accepted = visit(child, volume, depth + 1, source, hash);
                 if (close(child) || !accepted) goto invalid;
             } else if (row->type == VLNK) {
                 char target[PATH_MAX];
@@ -153,7 +160,7 @@ end:
     return ok;
 }
 
-int package_generation(const char *root, uint8_t result[32]) {
+static int generation(const char *root, int source, uint8_t result[32]) {
     int fd = open(root, O_RDONLY | O_CLOEXEC | O_DIRECTORY | O_NOFOLLOW);
     if (fd < 0) return 0;
     struct statfs fs;
@@ -165,7 +172,15 @@ int package_generation(const char *root, uint8_t result[32]) {
         CC_SHA256_Init(&hash);
         CC_SHA256_Update(&hash, &fs.f_fsid, sizeof(fs.f_fsid));
         CC_SHA256_Update(&hash, &st.st_ino, sizeof(st.st_ino));
-        ok = visit(fd, st.st_dev, 0, &hash) && CC_SHA256_Final(result, &hash);
+        ok = visit(fd, st.st_dev, 0, source, &hash) && CC_SHA256_Final(result, &hash);
     }
     return !close(fd) && ok;
+}
+
+int package_generation(const char *root, uint8_t result[32]) {
+    return generation(root, 0, result);
+}
+
+int source_generation(const char *root, uint8_t result[32]) {
+    return generation(root, 1, result);
 }

@@ -198,7 +198,6 @@ private func verifyContents(_ reads: [Read]) throws {
 
 private func treeReads(_ base: String, roots: [String], input: [String: String]? = nil,
                        bundle: [String: FileStamp]? = nil) throws -> [Read] {
-    let ignored: Set<String> = [".git", ".build", ".swiftpm", "xcuserdata", ".DS_Store"]
     var seen: Set<String> = []
     var reads: [Read] = []
     func visit(_ relative: String, _ kind: UInt8 = UInt8(DT_UNKNOWN)) throws {
@@ -232,7 +231,7 @@ private func treeReads(_ base: String, roots: [String], input: [String: String]?
                     String(bytes: $0.prefix(length), encoding: .utf8)
                 }
                 guard let child = name else { throw Miss() }
-                if child == "." || child == ".." || (input != nil && ignored.contains(child)) { continue }
+                if child == "." || child == ".." || (input != nil && source_ignored(child) != 0) { continue }
                 try visit(relative.isEmpty ? child : relative + "/" + child, entry.pointee.d_type)
             }
         case S_IFREG:
@@ -349,21 +348,44 @@ private func verify(_ args: [String], driver: String) throws -> Report {
         } else if p.mirror != nil { throw Miss() }
     }
 
-    @Sendable func checkSources() throws {
+    // This stamp lives only for one invocation. It brackets the full byte checks
+    // on both the sources and products. Unsupported filesystems use two reads.
+    @Sendable func sourceStamp() throws -> Data? {
+        var result = Data()
+        for relative in p.roots {
+            let path = root + "/" + relative
+            guard try resolved(path) == path else { throw Miss() }
+            var bytes = [UInt8](repeating: 0, count: 32)
+            guard source_generation(path, &bytes) == 1 else { return nil }
+            result.append(contentsOf: bytes)
+        }
+        return result
+    }
+
+    let before = try sourceStamp()
+    @Sendable func checkMetadata() throws {
         try verifyTools(p.tools)
         let sources = try fs.contentsOfDirectory(atPath: driver).filter { $0.hasSuffix(".py") }
         guard sources.allSatisfy({ p.driver[driver + "/" + $0] != nil }) else { throw Miss() }
         try verifyFiles(p.driver)
         try verifyFiles(p.pinned)
-        try verifyTree(root, roots: p.roots, input: p.files)
+        if before == nil { try verifyTree(root, roots: p.roots, input: p.files) }
     }
 
-    // Check both input sets on each side of the product reads.
-    let inputs: [@Sendable () throws -> Void] = [checkSources, checkMirror]
+    let inputs: [@Sendable () throws -> Void] = [checkMetadata, checkMirror]
     let products = [p.product, p.report.product]
     try verifyAll(inputs.count) { try inputs[$0]() }
-    try verifyAll(products.count) { try verifyTree(products[$0], roots: [""], bundle: p.contents) }
-    try verifyAll(inputs.count) { try inputs[$0]() }
+    try verifyAll(products.count + (before == nil ? 0 : 1)) { i in
+        if i == products.count {
+            try verifyTree(root, roots: p.roots, input: p.files)
+        } else {
+            try verifyTree(products[i], roots: [""], bundle: p.contents)
+        }
+    }
+    let final = inputs + [{
+        if let before, try sourceStamp() != before { throw Miss() }
+    }]
+    try verifyAll(final.count) { try final[$0]() }
     return p.report
 }
 

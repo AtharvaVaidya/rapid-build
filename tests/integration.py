@@ -216,6 +216,43 @@ class ProjectTests(unittest.TestCase):
         self.assertEqual(compiles(), ["Components.0"])
         self.assert_matches_clean(changed_api)
 
+    def test_recent_requires_every_source_byte_and_member(self):
+        self.build()
+        cache = self.data / "Rapid.noindex"
+        request = json.loads((cache / "recent.json").read_bytes())["request"]
+
+        def matches():
+            process = subprocess.run([ROOT / ".build/recent", request["driver"], *request["args"]],
+                                     cwd=self.project, env=self.env, capture_output=True)
+            if process.returncode:
+                return False
+            self.assertEqual(json.loads(process.stdout)["cache"], "local")
+            return True
+
+        original = self.title.read_bytes()
+        stamp = self.title.stat()
+        self.assertTrue(matches())
+        self.title.write_bytes(b"!" + original[1:])
+        os.utime(self.title, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+        self.assertFalse(matches())
+        self.title.write_bytes(original)
+        self.assertTrue(matches())
+        extra = self.folder / "Extra.swift"
+        extra.write_bytes(original)
+        self.assertFalse(matches())
+        extra.unlink()
+        outside = self.work / "Elsewhere.swift"
+        self.title.rename(outside)
+        self.assertFalse(matches())
+        self.title.symlink_to(outside)
+        self.assertFalse(matches())
+        self.title.unlink()
+        outside.rename(self.title)
+        ignored = self.folder / ".build"
+        ignored.mkdir()
+        (ignored / "Scratch.swift").write_bytes(b"")
+        self.assertTrue(matches())
+
     def test_automatic_project_discovery(self):
         first = self.build(configured=False)
         self.assertEqual(first["source_count"], 5)
