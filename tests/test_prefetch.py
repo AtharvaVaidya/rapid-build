@@ -5,11 +5,14 @@ import tempfile
 import threading
 from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "rapid"))
 
 from native_packages import MANIFEST_WORKERS
-from prefetch import prefetch
+from native_tools import Tools
+from prefetch import framework_probes, prefetch
+from schedule import warm_sdk
 from sdk_cache import ImportStore
 from workspace import transaction
 
@@ -101,6 +104,62 @@ class PrefetchTests(unittest.TestCase):
         store.source.mkdir()
         with self.assertRaises(ValueError):
             store.open(pcm, populate=False, prefetched=True)
+
+
+class FrameworkTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve()
+        self.module = self.root / "Metrics.framework/Modules/Metrics.swiftmodule"
+        self.module.mkdir(parents=True)
+        self.file = self.module / "arm64-vendor-ios-simulator.swiftinterface"
+        self.file.touch()
+        self.compiler = SimpleNamespace(
+            tool=SimpleNamespace(release=False, destination="simulator"),
+            graph=SimpleNamespace(packages=SimpleNamespace(packages=self.root / "mirror")),
+            nodes={"Metrics": SimpleNamespace(language="binary", framework=lambda _: self.module.parents[1]),
+                   "Data": SimpleNamespace(language="swift")},
+            modules={key: SimpleNamespace(dependencies=["Data", "Metrics"]) for key in ("Main", "Widgets")},
+            build=SimpleNamespace(args=SimpleNamespace(jobs=8), units=SimpleNamespace(hits=set(), imports=None)))
+
+    def test_only_textual_frameworks_and_only_one_consumer(self):
+        self.assertEqual(framework_probes(self.compiler), {"Main": ["Metrics"]})
+        self.file.rename(self.file.with_suffix(".swiftmodule"))
+        self.assertFalse(framework_probes(self.compiler))
+
+    def test_does_not_compete_with_cached_modules_or_small_builds(self):
+        c = self.compiler
+        for key, value, owner in (
+            ("release", True, c.tool), ("destination", "device", c.tool), ("jobs", 2, c.build.args),
+            ("hits", {"Data"}, c.build.units), ("imports", SimpleNamespace(offered=4), c.build.units)
+        ):
+            with patch.object(owner, key, value):
+                self.assertFalse(framework_probes(c))
+
+    def test_consumer_command_is_unchanged_and_only_probe_errors_are_optional(self):
+        c = self.compiler
+        (self.root / "Main").mkdir()
+        c.root = self.root
+        c.commands = {"Main": ["swift-frontend", "-c", "{sources}", "-module-name", "Main", "-swift-version", "6"]}
+        original = list(c.commands["Main"])
+        c.tool = Tools.__new__(Tools)
+        c.tool.events, c.tool.start, c.tool.diagnostics = [], 0, self.root / "diagnostics"
+        failed = SimpleNamespace(returncode=1, stdout=b"", stderr=b"unavailable")
+        with patch("native_tools.subprocess.run", return_value=failed) as execute:
+            warm_sdk(c, "Main", ["Metrics"])
+            invocation = execute.call_args[0][0]
+            self.assertIn("-typecheck", invocation)
+            self.assertIn("ImportProbe", invocation)
+            self.assertEqual(invocation[-2:], ["-swift-version", "6"])
+            self.assertEqual((self.root / "Main/Imports.swift").read_text(), "import Metrics\n")
+            self.assertEqual(c.commands["Main"], original)
+            self.assertEqual(c.tool.events[0]["exit"], 1)
+            with self.assertRaisesRegex(ValueError, "Failed Main.0"):
+                c.tool.run("Main.0", original, self.root / "real.log")
+            failed.returncode = -9
+            with self.assertRaisesRegex(ValueError, "Failed Main.imports"):
+                warm_sdk(c, "Main", ["Metrics"])
 
 
 if __name__ == "__main__":

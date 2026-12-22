@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+import unicodedata
 
 
 def partition(sources: list[str], count: int, weights=None):
@@ -17,3 +18,22 @@ def partition(sources: list[str], count: int, weights=None):
         loads[index] += sizes[path]
         group[path] = index
     return [[s for s in sources if group[s] == i] for i in range(count)]
+
+
+def translation_units(sources, width):
+    """Group adjacent inputs with the same flags and distinct implicit object names."""
+    batch, names = [], set()
+    previous = None
+    for source in sources:
+        path = Path(source)
+        key = path.parent, path.suffix
+        stem = unicodedata.normalize("NFD", path.stem).casefold()
+        if batch and (key != previous or len(batch) >= width or stem in names
+                      or path.suffix not in {".c", ".cc", ".cpp", ".cxx", ".m", ".mm"}):
+            yield tuple(batch)
+            batch, names = [], set()
+        batch.append(source)
+        names.add(stem)
+        previous = key
+    if batch:
+        yield tuple(batch)

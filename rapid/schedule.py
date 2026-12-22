@@ -8,8 +8,9 @@ from graphlib import TopologicalSorter
 from heapq import heappop, heappush
 from pathlib import Path
 
-from batches import partition
+from batches import partition, translation_units
 from incremental import configured as incremental_modules, compile_objects
+from prefetch import framework_probes
 from project import CONFIG, ROOT
 
 
@@ -51,15 +52,16 @@ def schedule(jobs, capacity):
             raise
 
 
-def warm_sdk(compiler, name):
+def warm_sdk(compiler, name, libraries=()):
     """Load framework imports while package interfaces are still being emitted."""
     flags = compiler.commands[name].copy()
     source = compiler.root / name / "Imports.swift"
-    source.write_text("import Foundation\nimport SwiftUI\nimport UIKit\n")
+    modules = libraries or ("Foundation", "SwiftUI", "UIKit")
+    source.write_text("".join(f"import {module}\n" for module in modules))
     flags[flags.index("-c")] = "-typecheck"
     flags[flags.index("{sources}")] = str(source)
     flags[flags.index("-module-name") + 1] = "ImportProbe"
-    compiler.tool.run(name + ".imports", flags, source.with_suffix(".log"))
+    compiler.tool.run(name + ".imports", flags, source.with_suffix(".log"), speculative=bool(libraries))
 
 
 def compile_jobs(compiler):
@@ -76,6 +78,11 @@ def compile_jobs(compiler):
             raise ValueError("Invalid relative source weight")
         weights[str(ROOT / path)] = weight
     result = {}
+    for name, libraries in framework_probes(compiler).items():
+        # Staging these binaries is the only prerequisite. The normal consumer
+        # keeps its full dependency list and issues its own imports.
+        before = tuple(("interface", item) for item in libraries)
+        result["imports", name] = Job(before, partial(warm_sdk, compiler, name, libraries), 150)
 
     def cost(sources):
         # Generated sources might still be in flight. Account for ordinary files
@@ -107,11 +114,17 @@ def compile_jobs(compiler):
             compiler.frontend(name, list(compiler.objects[name]), 0, emit_module=True)
         compiler.build.units.finish_interface(name, compiler)
 
-    def clang(name, source, output):
-        if name in hits:
-            return
-        inputs(name)
-        compiler.c_compile(name, source, output)
+    # Preserve file-level parallelism in smaller builds. The compiler still
+    # processes each translation unit separately, including its preprocessor.
+    native_count = sum(len(compiler.objects[n]) for n in compiler.clang if n not in hits)
+    c_width = min(12, max(1, native_count // compiler.build.args.jobs))
+    if compiler.tool.release or compiler.tool.destination != "simulator":
+        c_width = 1
+
+    def clang(name, batch):
+        if name not in hits:
+            inputs(name)
+            compiler.c_compile(name, batch)
 
     for name, upstream in graph.items():
         imports = tuple(("interface", n) for n in upstream)
@@ -132,8 +145,8 @@ def compile_jobs(compiler):
         if not sources:
             raise ValueError(f"No sources to compile in {name}")
         if name in compiler.clang:
-            for i, (source, output) in enumerate(sources.items()):
-                result["object", name, i] = Job(imports, partial(clang, name, source, output))
+            for i, batch in enumerate(translation_units(sources, c_width)):
+                result["object", name, i] = Job(imports, partial(clang, name, batch), 1 + len(batch) // 3)
         else:
             count = 1 if compiler.tool.release else configured.get(name, min(6, (len(sources) + 23) // 24))
             if type(count) is not int or not 1 <= count <= 64:

@@ -66,3 +66,24 @@ def prefetch(tool, project, work, jobs):
         for job in pending:
             job.result()
     tool.prefetched = True
+
+
+def framework_probes(compiler):
+    """Resolve a binary dependency's textual module once, in its first consumer's context."""
+    cache = compiler.build.units.imports
+    if (compiler.tool.release or compiler.tool.destination != "simulator"
+            or compiler.build.args.jobs < 5 or compiler.build.units.hits or (cache and cache.offered)):
+        return {}
+    seen = set()
+    groups = {}
+    for name, node in compiler.modules.items():
+        for key in node.dependencies:
+            target = compiler.nodes[key]
+            if target.language != "binary" or key in seen or not key.isascii() or not key.isidentifier():
+                continue
+            seen.add(key)
+            framework = target.framework(compiler.graph.packages.packages)
+            module = framework / "Modules" / (key + ".swiftmodule")
+            if any(module.glob("arm64-*-ios-simulator.swiftinterface")):
+                groups.setdefault(name, []).append(key)
+    return groups

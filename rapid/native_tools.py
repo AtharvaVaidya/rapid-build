@@ -89,11 +89,16 @@ class Tools:
                           "SWIFT_DRIVER_SWIFT_FRONTEND_EXEC": "swift-frontend", "SWIFT_DRIVER_CLANG_EXEC": "clang"}.items():
             os.environ[key] = str(self.bin / tool)
 
-    def run(self, label, args, log, cwd=None):
+    def run(self, label, args, log, cwd=None, *, speculative=False):
         start = time.monotonic()
         result = subprocess.run(args, cwd=cwd, capture_output=True)
         self.events.append({"job": label, "start": start - self.start, "seconds": time.monotonic() - start,
                             "exit": result.returncode})
+        if speculative and result.returncode == 1 and "-typecheck" in args:
+            # A dependency can be conditionally imported. The actual source
+            # remains authoritative and its errors always fail the build.
+            log.write_bytes(result.stderr + result.stdout)
+            return None
         if result.returncode:
             folder = self.diagnostics
             if folder.is_symlink():

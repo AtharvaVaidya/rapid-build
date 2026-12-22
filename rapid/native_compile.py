@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
 import json
+import os
 from pathlib import Path
 import shlex
 
@@ -229,7 +230,7 @@ class Compiler:
             cmd += ["-output-filelist", listing]
         self.tool.run(f"{name}.{part}", cmd, self.root / name / (str(part) + ".log"))
 
-    def c_compile(self, name, source, dest):
+    def c_flags(self, name, ext):
         node = self.clang[name]
         sdk = self.tool
         cmd = [sdk.bin / "clang", "-target", sdk.target(minimum(node, sdk)), "-isysroot", sdk.sdk,
@@ -240,7 +241,6 @@ class Compiler:
             mirror = self.graph.packages.packages / "checkouts"
             for path, alias in [(ROOT, "/^wt"), (mirror, "/^packages"), (self.build.generated, "/^generated")]:
                 cmd.append(f"-fmacro-prefix-map={path}={alias}")
-        ext = Path(source).suffix
         if ext in (".m", ".mm"):
             cmd += ["-fobjc-arc", "-fobjc-weak", "-fmodules", "-fmodule-name=" + node.module,
                     "-fmodules-cache-path=" + str(self.build.cache), "-DOBJC_OLD_DISPATCH_PROTOTYPES=1"]
@@ -250,8 +250,37 @@ class Compiler:
             cmd += ["-std=" + (node.manifest.get("cxxLanguageStandard") or "gnu++20"), "-stdlib=libc++"]
         elif ext in (".c", ".m") and node.manifest.get("cLanguageStandard"):
             cmd += ["-std=" + node.manifest["cLanguageStandard"]]
-        cmd += ["-c", source, "-o", dest]
-        sdk.run(f"{name}.{dest.stem}", cmd, dest.with_suffix(".log"))
+        return cmd
+
+    def c_compile(self, name, batch):
+        first = Path(batch[0])
+        flags = self.c_flags(name, first.suffix)
+        outputs = self.objects[name]
+        # Relative environment include paths depend on the invoking directory.
+        include_env = ("CPATH", "C_INCLUDE_PATH", "CPLUS_INCLUDE_PATH", "OBJC_INCLUDE_PATH", "OBJCPLUS_INCLUDE_PATH")
+        if len(batch) == 1 or any(key in os.environ for key in include_env):
+            for source in batch:
+                dest = outputs[source]
+                self.tool.run(f"{name}.{dest.stem}", [*flags, "-c", source, "-o", dest], dest.with_suffix(".log"))
+            return
+        # With multiple inputs the driver derives each output from its basename.
+        # Keep those outputs private until the whole invocation succeeds.
+        directory = outputs[batch[0]].with_suffix(".group")
+        directory.mkdir()
+        moves = {directory / Path(src).with_suffix(".o").name: outputs[src] for src in batch}
+        if len(moves) != len(batch) or any(not Path(src).is_absolute() or Path(src).suffix != first.suffix
+                                           for src in batch):
+            raise ValueError(f"Incompatible translation units in {name}")
+        self.tool.run(f"clang.{name}.{directory.stem}", [*flags, "-fintegrated-cc1", "-c", *batch],
+                      directory.with_suffix(".log"), cwd=directory)
+        if set(directory.iterdir()) != moves.keys() or any(
+            path.is_symlink() or not path.is_file() or path.stat().st_nlink != 1 or os.path.lexists(dest)
+            for path, dest in moves.items()
+        ):
+            raise ValueError(f"Unexpected compiler outputs in {name}")
+        for path, dest in moves.items():
+            path.rename(dest)
+        directory.rmdir()
 
     def link_spec(self, name):
         entry = self.entries[name]
