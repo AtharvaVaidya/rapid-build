@@ -12,6 +12,8 @@ import subprocess
 from inputs import atomic_json, digest, packed, read_json, scope
 from native_project import inside
 
+MANIFEST_WORKERS = 12
+
 
 def identifier(name):
     return re.sub("[^A-Za-z_0-9]", "_", name)
@@ -157,7 +159,7 @@ class Manifests:
             wave[identity] = (checkouts[identity], pin["revision"])
         # Local manifests often reveal other local dependencies. Submit them as
         # soon as they are known, independently of unrelated pinned checkouts.
-        with ThreadPoolExecutor(min(12, os.cpu_count() or 1)) as pool:
+        with ThreadPoolExecutor(min(MANIFEST_WORKERS, os.cpu_count() or 1)) as pool:
             pending = set()
 
             def submit(identity, path, revision):

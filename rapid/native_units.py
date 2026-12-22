@@ -242,7 +242,8 @@ class Units:
         headers = {k: self.keys[k] for k in compiler.headers}
         context = ["native", self.common, headers]
         store = ImportStore(self.build.tool.state, context, self.args.shared)
-        return store, store.open(self.build.cache, populate=False, reuse=not self.args.rebuild)
+        return store, store.open(self.build.cache, populate=False, reuse=not self.args.rebuild,
+                                 prefetched=self.build.tool.prefetched)
 
     def bind_imports(self, compiler, prepared):
         if prepared is None or not compiler.objects.keys() - self.hits:

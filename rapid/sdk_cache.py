@@ -44,12 +44,16 @@ class ImportStore:
             raise ValueError("Damaged SDK cache entry")
         return receipt
 
-    def open(self, cache, *, populate, reuse=True):
+    def open(self, cache, *, populate, reuse=True, prefetched=False):
         start = time.monotonic()
         self.cache = cache
         self.in_place = False
         flags = []
-        if reuse and (self.source.exists() or self.source.is_symlink()):
+        if prefetched:
+            if cache.is_symlink() or not cache.is_dir() or self.source.exists() or self.source.is_symlink():
+                raise ValueError("Unexpected compiler import state")
+            self.write = populate
+        elif reuse and (self.source.exists() or self.source.is_symlink()):
             receipt = self.validate()
             self.offered = len(receipt["files"])
             inputs = self.source / "files"

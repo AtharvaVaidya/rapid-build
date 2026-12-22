@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import os
+from contextlib import nullcontext
 from pathlib import Path
 import subprocess
 import tempfile
@@ -14,6 +15,7 @@ from native_packages import Graph, Manifests
 from native_project import Project, read_project
 from native_tools import Tools, layout_options
 from project import CONFIG, ROOT, TARGETS, configure
+from prefetch import prefetch
 from publish import publish
 from store import exclusive
 from workspace import local_cache, transaction
@@ -92,19 +94,20 @@ def compile_product(args, state):
         mirror = state / "offline"
         (mirror / "checkouts").mkdir(parents=True, exist_ok=True)
     packages = Manifests(tool, state, mirror)
-    packages.read(project)
-    graph = Graph(project, packages)
-    data = dict(entries={key: len(edges) for key, edges in graph.entry.items()},
-                packages=len(packages.docs), evaluated=packages.loaded, modules=len(graph.targets),
-                plan=time.monotonic() - started)
     try:
-        if args.plan:
-            data["dependencies"] = {n: node.dependencies for n, node in graph.targets.items()}
-            data["dependencies"].update(graph.entry)
-            return data
-        from native_build import assemble
-        covered(graph, products.files, args.target)
-        with transaction(state) as work:
+        with (nullcontext() if args.plan else transaction(state)) as work:
+            with prefetch(tool, project, work, args.jobs):
+                packages.read(project)
+                graph = Graph(project, packages)
+            data = dict(entries={key: len(edges) for key, edges in graph.entry.items()},
+                        packages=len(packages.docs), evaluated=packages.loaded, modules=len(graph.targets),
+                        plan=time.monotonic() - started)
+            if args.plan:
+                data["dependencies"] = {n: node.dependencies for n, node in graph.targets.items()}
+                data["dependencies"].update(graph.entry)
+                return data
+            from native_build import assemble
+            covered(graph, products.files, args.target)
             data.update(assemble(tool, graph, args, products))
             product = Path(data["product"])
             if product.parent != work:

@@ -126,7 +126,7 @@ def compile_jobs(compiler):
             continue
         imports_cache = compiler.build.units.imports
         if (name in compiler.entries and imports and compiler.build.args.jobs > 2
-                and not hits and not (imports_cache and imports_cache.offered)):
+                and not compiler.tool.prefetched and not hits and not (imports_cache and imports_cache.offered)):
             result["imports", name] = Job((), partial(warm_sdk, compiler, name))
         sources = compiler.objects[name]
         if not sources:
