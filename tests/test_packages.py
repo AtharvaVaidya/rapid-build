@@ -112,6 +112,33 @@ class PackageTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             mirror_stamp(self.mirror, self.state)
 
+    def test_nested_packages_stay_stable_and_track_deep_changes(self):
+        branches = []
+        for i in range(36):
+            folder = self.file.parent / str(i) / ("nested/" * (1 + i % 12))
+            folder.mkdir(parents=True)
+            leaf = folder / "header.h"
+            leaf.write_bytes(b"left")
+            branches.append(leaf)
+
+        initial = mirror_stamp(self.mirror, self.state)
+        for _ in range(4):
+            self.assertEqual(mirror_stamp(self.mirror, self.state), initial)
+        leaf = branches[-1]
+        stamp = leaf.stat()
+        leaf.write_bytes(b"next")
+        os.utime(leaf, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+        after = mirror_stamp(self.mirror, self.state)
+        self.assertNotEqual(initial[0], after[0])
+        self.assertEqual(after[0], self.verify())
+        if initial[1] is not None:
+            self.assertIsNotNone(after[1])
+            self.assertNotEqual(initial[1], after[1])
+        leaf.unlink()
+        leaf.symlink_to(self.state)
+        with self.assertRaises(ValueError):
+            mirror_stamp(self.mirror, self.state)
+
     def test_ignored_file_and_binary_in_place(self):
         original = self.verify()
         self.assertEqual(self.verify(), original)

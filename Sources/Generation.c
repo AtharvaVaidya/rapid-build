@@ -4,6 +4,7 @@
 #include <CommonCrypto/CommonDigest.h>
 #include <dispatch/dispatch.h>
 #include <fcntl.h>
+#include <stdatomic.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -30,51 +31,77 @@ static const attrgroup_t fields = ATTR_CMN_RETURNED_ATTRS | ATTR_CMN_NAME |
     ATTR_CMN_DEVID | ATTR_CMN_OBJTYPE | ATTR_CMN_CRTIME | ATTR_CMN_MODTIME |
     ATTR_CMN_CHGTIME | ATTR_CMN_ACCESSMASK | ATTR_CMN_GEN_COUNT | ATTR_CMN_FILEID;
 
-static int visit(int, dev_t, unsigned, int, CC_SHA256_CTX *);
+// The limit on outstanding tasks is independent of the directory layout.
+// Fall back to a full read for pathological trees and on any resource failure.
+enum { pendingLimit = 14, directoryLimit = 262144, depthLimit = 128 };
+
+typedef struct {
+    dispatch_group_t group;
+    dev_t volume;
+    int source;
+    atomic_int slots;
+    atomic_uint directories;
+} Pool;
+
+typedef struct Node {
+    Pool *pool;
+    int fd, valid;
+    unsigned depth, count;
+    uint8_t digest[CC_SHA256_DIGEST_LENGTH];
+    struct Node *child, *next;
+} Node;
 
 int source_ignored(const char *name) {
     return !strcmp(name, ".git") || !strcmp(name, ".build") || !strcmp(name, ".swiftpm") ||
            !strcmp(name, "xcuserdata") || !strcmp(name, ".DS_Store");
 }
 
-typedef struct {
-    const char *name;
-    uint8_t digest[CC_SHA256_DIGEST_LENGTH];
-    int valid;
-} Branch;
+static int visit(Node *parent);
 
-typedef struct {
-    int parent;
-    dev_t volume;
-    unsigned depth;
-    int source;
-    Branch *children;
-} Batch;
-
-static void scan_branch(void *context, size_t index) {
-    Batch *batch = context;
-    Branch *branch = &batch->children[index];
-    branch->valid = 0;
-    int child = openat(batch->parent, branch->name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
-    if (child < 0) return;
-    CC_SHA256_CTX digest;
-    CC_SHA256_Init(&digest);
-    int accepted = visit(child, batch->volume, batch->depth + 1, batch->source, &digest);
-    if (!close(child) && accepted) branch->valid = CC_SHA256_Final(branch->digest, &digest);
+static void scan(Node *node) {
+    node->valid = visit(node);
+    if (close(node->fd)) node->valid = 0;
 }
 
-static int hash_branches(Batch *batch, size_t count, CC_SHA256_CTX *hash) {
-    if (count == 0) return 1;
-    dispatch_apply_f(count, DISPATCH_APPLY_AUTO, batch, scan_branch);
-    for (size_t i = 0; i < count; i++) {
-        if (!batch->children[i].valid) return 0;
-        CC_SHA256_Update(hash, batch->children[i].digest, CC_SHA256_DIGEST_LENGTH);
+static void worker(void *context) {
+    Node *node = context;
+    scan(node);
+    atomic_fetch_add_explicit(&node->pool->slots, 1, memory_order_relaxed);
+}
+
+// Only the parent writes its child list. A worker never waits for other workers,
+// even if every slot is busy. Its file descriptor is independent of the parent's.
+static Node *start_child(Node *parent, const char *name) {
+    Pool *pool = parent->pool;
+    if (atomic_fetch_add_explicit(&pool->directories, 1, memory_order_relaxed) >= directoryLimit) return NULL;
+    Node *node = calloc(1, sizeof(*node));
+    if (!node) return NULL;
+    node->pool = pool;
+    node->depth = parent->depth + 1;
+    node->fd = openat(parent->fd, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (node->fd < 0) {
+        free(node);
+        return NULL;
     }
-    return 1;
+    if (atomic_fetch_sub_explicit(&pool->slots, 1, memory_order_relaxed) > 0) {
+        dispatch_queue_t queue = dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
+        dispatch_group_async_f(pool->group, queue, node, worker);
+    } else {
+        atomic_fetch_add_explicit(&pool->slots, 1, memory_order_relaxed);
+        scan(node);
+    }
+    return node;
 }
 
-static int visit(int fd, dev_t volume, unsigned depth, int source, CC_SHA256_CTX *hash) {
-    if (depth > 128) return 0;
+static int visit(Node *parent) {
+    int fd = parent->fd;
+    unsigned depth = parent->depth;
+    dev_t volume = parent->pool->volume;
+    int source = parent->pool->source;
+    if (depth > depthLimit) return 0;
+    Node **tail = &parent->child;
+    CC_SHA256_CTX hash;
+    CC_SHA256_Init(&hash);
     struct attrlist list = {
         .bitmapcount = ATTR_BIT_MAP_COUNT, .commonattr = fields, .fileattr = ATTR_FILE_DATALENGTH
     };
@@ -82,20 +109,11 @@ static int visit(int fd, dev_t volume, unsigned depth, int source, CC_SHA256_CTX
     char *bytes = malloc(capacity);
     if (!bytes) return 0;
     int ok = 1;
-    // Visit the subtrees in each checkout or artifact concurrently. Fold their digests in
-    // directory order, independent of worker completion order and buffer boundaries.
-    enum { width = 64 };
-    const int parallel = depth == 2;
-    Branch *branches = parallel ? malloc(width * sizeof(Branch)) : NULL;
-    if (parallel && !branches) { free(bytes); return 0; }
-    Batch batch = {fd, volume, depth, source, branches};
-    CC_SHA256_CTX children;
-    if (parallel) CC_SHA256_Init(&children);
     for (;;) {
         int count = getattrlistbulk(fd, &list, bytes, capacity, FSOPT_PACK_INVAL_ATTRS | FSOPT_ATTR_CMN_EXTENDED);
         if (count < 0) goto invalid;
         if (!count) break;
-        size_t position = 0, used = 0;
+        size_t position = 0;
         for (int i = 0; i < count; ++i) {
             size_t fixed = offsetof(Entry, lengthOfData);
             if (position % 4 || position > capacity - fixed) goto invalid;
@@ -118,49 +136,52 @@ static int visit(int fd, dev_t volume, unsigned depth, int source, CC_SHA256_CTX
             if (source && source_ignored(name)) continue;
             if (!source && depth == 0 && strcmp(name, "checkouts") && strcmp(name, "artifacts")) continue;
             if (!source && depth == 0 && row->type != VDIR) goto invalid;
-            CC_SHA256_Update(hash, &depth, sizeof(depth));
-            CC_SHA256_Update(hash, name, (CC_LONG)length);
-            CC_SHA256_Update(hash, &row->device, (CC_LONG)(fixed - offsetof(Entry, device)));
+            CC_SHA256_Update(&hash, &depth, sizeof(depth));
+            CC_SHA256_Update(&hash, name, (CC_LONG)length);
+            CC_SHA256_Update(&hash, &row->device, (CC_LONG)(fixed - offsetof(Entry, device)));
             if (row->type == VDIR) {
-                if (parallel) {
-                    branches[used++].name = name;
-                    if (used == width) {
-                        if (!hash_branches(&batch, used, &children)) goto invalid;
-                        used = 0;
-                    }
-                    continue;
-                }
-                int child = openat(fd, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
-                if (child < 0) goto invalid;
-                int accepted = visit(child, volume, depth + 1, source, hash);
-                if (close(child) || !accepted) goto invalid;
+                Node *node = start_child(parent, name);
+                if (!node) goto invalid;
+                *tail = node;
+                tail = &node->next;
+                parent->count++;
             } else if (row->type == VLNK) {
                 char target[PATH_MAX];
                 ssize_t n = readlinkat(fd, name, target, sizeof(target));
                 if (n <= 0 || (size_t)n >= sizeof(target)) goto invalid;
                 target[n] = 0;
-                CC_SHA256_Update(hash, target, (CC_LONG)n + 1);
+                CC_SHA256_Update(&hash, target, (CC_LONG)n + 1);
             } else if (row->type != VREG) {
                 goto invalid;
             }
         }
-        if (!hash_branches(&batch, used, &children)) goto invalid;
     }
-    if (parallel) {
-        uint8_t digest[CC_SHA256_DIGEST_LENGTH];
-        CC_SHA256_Final(digest, &children);
-        CC_SHA256_Update(hash, digest, sizeof(digest));
-    }
+    ok = CC_SHA256_Final(parent->digest, &hash);
     goto end;
 invalid:
     ok = 0;
 end:
-    free(branches);
     free(bytes);
     return ok;
 }
 
-static int generation(const char *root, int source, uint8_t result[32]) {
+// Fold in directory order after the group drains. Child counts make the tree
+// unambiguous even when several directory names or contents are identical.
+static int finish(Node *node, CC_SHA256_CTX *hash) {
+    int ok = node->valid;
+    CC_SHA256_Update(hash, node->digest, sizeof(node->digest));
+    CC_SHA256_Update(hash, &node->count, sizeof(node->count));
+    Node *child = node->child;
+    while (child) {
+        Node *next = child->next;
+        if (!finish(child, hash)) ok = 0;
+        free(child);
+        child = next;
+    }
+    return ok;
+}
+
+static int tree_generation(const char *root, int source, uint8_t result[32]) {
     int fd = open(root, O_RDONLY | O_CLOEXEC | O_DIRECTORY | O_NOFOLLOW);
     if (fd < 0) return 0;
     struct statfs fs;
@@ -172,15 +193,23 @@ static int generation(const char *root, int source, uint8_t result[32]) {
         CC_SHA256_Init(&hash);
         CC_SHA256_Update(&hash, &fs.f_fsid, sizeof(fs.f_fsid));
         CC_SHA256_Update(&hash, &st.st_ino, sizeof(st.st_ino));
-        ok = visit(fd, st.st_dev, 0, source, &hash) && CC_SHA256_Final(result, &hash);
+        Pool pool = {
+            .group = dispatch_group_create(), .volume = st.st_dev,
+            .source = source, .slots = pendingLimit, .directories = 0
+        };
+        Node node = {.pool = &pool, .fd = fd};
+        node.valid = visit(&node);
+        dispatch_group_wait(pool.group, DISPATCH_TIME_FOREVER);
+        dispatch_release(pool.group);
+        ok = finish(&node, &hash) && CC_SHA256_Final(result, &hash);
     }
     return !close(fd) && ok;
 }
 
 int package_generation(const char *root, uint8_t result[32]) {
-    return generation(root, 0, result);
+    return tree_generation(root, 0, result);
 }
 
 int source_generation(const char *root, uint8_t result[32]) {
-    return generation(root, 1, result);
+    return tree_generation(root, 1, result);
 }
