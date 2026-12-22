@@ -124,10 +124,10 @@ private func verifyTools(_ tools: [String: [Int64]]) throws {
 
 private struct Read {
     let path: String
-    let size: Int64
+    let size: Int64?
     let mode: UInt16?
     let start: Int64
-    let length: Int
+    let length: Int?
     let expected: String
 
     func verify() throws {
@@ -136,7 +136,24 @@ private struct Read {
         defer { close(fd) }
         var meta = stat()
         guard fstat(fd, &meta) == 0, meta.st_mode & S_IFMT == S_IFREG,
-              meta.st_size == size, mode == nil || meta.st_mode & 0o7777 == mode else { throw Miss() }
+              meta.st_size >= 0, size == nil || meta.st_size == size,
+              mode == nil || meta.st_mode & 0o7777 == mode else { throw Miss() }
+        let length = length ?? Int(meta.st_size)
+        let width = Int(FileStamp.Chunks.width)
+        if length > width {
+            var hash = SHA256()
+            var buffer = Data(count: width)
+            var offset = 0
+            while offset < length {
+                let n = min(buffer.count, length - offset)
+                let actual = buffer.withUnsafeMutableBytes { pread(fd, $0.baseAddress, n, start + Int64(offset)) }
+                guard actual == n else { throw Miss() }
+                hash.update(data: buffer.prefix(n))
+                offset += n
+            }
+            guard hexString(hash.finalize()) == expected else { throw Miss() }
+            return
+        }
         var data = Data(count: length)
         if length > 0 {
             let actual = data.withUnsafeMutableBytes { pread(fd, $0.baseAddress, length, start) }
@@ -163,11 +180,11 @@ private final class Verdict: @unchecked Sendable {
     }
 }
 
-private func verifyContents(_ reads: [Read]) throws {
+private func verifyAll(_ count: Int, _ check: @Sendable (Int) throws -> Void) throws {
     let result = Verdict()
-    DispatchQueue.concurrentPerform(iterations: reads.count) { i in
+    DispatchQueue.concurrentPerform(iterations: count) { i in
         do {
-            try reads[i].verify()
+            try check(i)
         } catch {
             result.reject()
         }
@@ -175,18 +192,34 @@ private func verifyContents(_ reads: [Read]) throws {
     try result.requireSuccess()
 }
 
+private func verifyContents(_ reads: [Read]) throws {
+    try verifyAll(reads.count) { try reads[$0].verify() }
+}
+
 private func treeReads(_ base: String, roots: [String], input: [String: String]? = nil,
                        bundle: [String: FileStamp]? = nil) throws -> [Read] {
     let ignored: Set<String> = [".git", ".build", ".swiftpm", "xcuserdata", ".DS_Store"]
     var seen: Set<String> = []
     var reads: [Read] = []
-    func visit(_ relative: String) throws {
+    func visit(_ relative: String, _ kind: UInt8 = UInt8(DT_UNKNOWN)) throws {
         let path = relative.isEmpty ? base : base + "/" + relative
-        var metadata = stat()
-        guard lstat(path, &metadata) == 0 else { throw Miss() }
-        switch metadata.st_mode & S_IFMT {
+        // The open file descriptor supplies the exact size and mode. Avoid a second
+        // path lookup when the directory entry already identifies the file type.
+        let form: mode_t
+        switch Int32(kind) {
+        case DT_REG: form = S_IFREG
+        case DT_DIR: form = S_IFDIR
+        case DT_UNKNOWN:
+            var metadata = stat()
+            guard lstat(path, &metadata) == 0 else { throw Miss() }
+            form = metadata.st_mode & S_IFMT
+        default: throw Miss()
+        }
+        switch form {
         case S_IFDIR:
-            guard let dir = opendir(path) else { throw Miss() }
+            let fd = open(path, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW)
+            guard fd >= 0 else { throw Miss() }
+            guard let dir = fdopendir(fd) else { close(fd); throw Miss() }
             defer { closedir(dir) }
             while true {
                 errno = 0
@@ -200,7 +233,7 @@ private func treeReads(_ base: String, roots: [String], input: [String: String]?
                 }
                 guard let child = name else { throw Miss() }
                 if child == "." || child == ".." || (input != nil && ignored.contains(child)) { continue }
-                try visit(relative.isEmpty ? child : relative + "/" + child)
+                try visit(relative.isEmpty ? child : relative + "/" + child, entry.pointee.d_type)
             }
         case S_IFREG:
             if let files = bundle {
@@ -208,13 +241,13 @@ private func treeReads(_ base: String, roots: [String], input: [String: String]?
                       files[index].key.utf8.elementsEqual(relative.utf8) else { throw Miss() }
             }
             let stamp = bundle?[relative]
-            let size = metadata.st_size
             if let expected = input?[relative] ?? stamp?.digest {
-                reads.append(Read(path: path, size: size, mode: stamp?.mode, start: 0,
-                                  length: Int(size), expected: expected))
+                reads.append(Read(path: path, size: nil, mode: stamp?.mode, start: 0,
+                                  length: nil, expected: expected))
             } else if let chunks = stamp?.chunks {
                 let width = FileStamp.Chunks.width
-                guard chunks.size == size, size > width,
+                let size = chunks.size
+                guard size > width,
                       chunks.blocks.count == (size - 1) / width + 1 else { throw Miss() }
                 for (index, expected) in chunks.blocks.enumerated() {
                     let start = Int64(index) * width
@@ -305,13 +338,7 @@ private func verify(_ args: [String], driver: String) throws -> Report {
           req.data == data, req.driver == driver, req.developer == env["DEVELOPER_DIR", default: ""],
           try req.config == value("--config"), try req.packages == value("--packages", "-clonedSourcePackagesDirPath"),
           try p.selected == selectedDeveloper() else { throw Miss() }
-    try verifyTools(p.tools)
-    let sources = try fs.contentsOfDirectory(atPath: driver).filter { $0.hasSuffix(".py") }
-    guard sources.allSatisfy({ p.driver[driver + "/" + $0] != nil }) else { throw Miss() }
-    try verifyFiles(p.driver)
-    try verifyFiles(p.pinned)
-    try verifyTree(root, roots: p.roots, input: p.files)
-    func checkMirror() throws {
+    @Sendable func checkMirror() throws {
         if let mirror = req.packages {
             guard let stamp = p.mirror else { throw Miss() }
             if let hint = p.generation {
@@ -321,14 +348,22 @@ private func verify(_ args: [String], driver: String) throws -> Report {
             }
         } else if p.mirror != nil { throw Miss() }
     }
-    try checkMirror()
-    try verifyTree(p.product, roots: [""], bundle: p.contents)
-    try verifyTree(p.report.product, roots: [""], bundle: p.contents)
-    try verifyTree(root, roots: p.roots, input: p.files)
-    try verifyFiles(p.pinned)
-    try checkMirror()
-    try verifyTools(p.tools)
-    try verifyFiles(p.driver)
+
+    @Sendable func checkSources() throws {
+        try verifyTools(p.tools)
+        let sources = try fs.contentsOfDirectory(atPath: driver).filter { $0.hasSuffix(".py") }
+        guard sources.allSatisfy({ p.driver[driver + "/" + $0] != nil }) else { throw Miss() }
+        try verifyFiles(p.driver)
+        try verifyFiles(p.pinned)
+        try verifyTree(root, roots: p.roots, input: p.files)
+    }
+
+    // Check both input sets on each side of the product reads.
+    let inputs: [@Sendable () throws -> Void] = [checkSources, checkMirror]
+    let products = [p.product, p.report.product]
+    try verifyAll(inputs.count) { try inputs[$0]() }
+    try verifyAll(products.count) { try verifyTree(products[$0], roots: [""], bundle: p.contents) }
+    try verifyAll(inputs.count) { try inputs[$0]() }
     return p.report
 }
 

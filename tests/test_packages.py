@@ -83,6 +83,35 @@ class PackageTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "pinned revision"):
             reader.evaluate(package)
 
+    def test_parallel_walk_checks_every_subtree_in_order(self):
+        # Span several directory buffers, with more children than one batch.
+        paths = []
+        for i in range(260):
+            directory = self.file.parent / f"subtree-{i:03}" / "sources"
+            directory.mkdir(parents=True)
+            leaf = directory / "value"
+            leaf.write_bytes(i.to_bytes(2, "big"))
+            paths.append(leaf)
+        initial = mirror_stamp(self.mirror, self.state)
+        for _ in range(3):
+            self.assertEqual(mirror_stamp(self.mirror, self.state), initial)
+        previous = initial
+        for i in (0, 63, 64, 128, 259):
+            item = paths[i]
+            stamp = item.stat()
+            item.write_bytes(b"!!")
+            os.utime(item, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+            current = mirror_stamp(self.mirror, self.state)
+            self.assertNotEqual(current[0], previous[0])
+            if previous[1] is not None and current[1] is not None:
+                self.assertNotEqual(current[1], previous[1])
+            self.assertEqual(current[0], self.verify())
+            previous = current
+        nested = paths[-1].parent / "escape"
+        nested.symlink_to(self.state)
+        with self.assertRaises(ValueError):
+            mirror_stamp(self.mirror, self.state)
+
     def test_ignored_file_and_binary_in_place(self):
         original = self.verify()
         self.assertEqual(self.verify(), original)

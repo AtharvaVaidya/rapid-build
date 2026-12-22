@@ -2,6 +2,7 @@
 // a writable mapping, a foreign mount or an unfamiliar file type forces a full read.
 #include "Generation.h"
 #include <CommonCrypto/CommonDigest.h>
+#include <dispatch/dispatch.h>
 #include <fcntl.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -29,6 +30,43 @@ static const attrgroup_t fields = ATTR_CMN_RETURNED_ATTRS | ATTR_CMN_NAME |
     ATTR_CMN_DEVID | ATTR_CMN_OBJTYPE | ATTR_CMN_CRTIME | ATTR_CMN_MODTIME |
     ATTR_CMN_CHGTIME | ATTR_CMN_ACCESSMASK | ATTR_CMN_GEN_COUNT | ATTR_CMN_FILEID;
 
+static int visit(int, dev_t, unsigned, CC_SHA256_CTX *);
+
+typedef struct {
+    const char *name;
+    uint8_t digest[CC_SHA256_DIGEST_LENGTH];
+    int valid;
+} Branch;
+
+typedef struct {
+    int parent;
+    dev_t volume;
+    unsigned depth;
+    Branch *children;
+} Batch;
+
+static void scan_branch(void *context, size_t index) {
+    Batch *batch = context;
+    Branch *branch = &batch->children[index];
+    branch->valid = 0;
+    int child = openat(batch->parent, branch->name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (child < 0) return;
+    CC_SHA256_CTX digest;
+    CC_SHA256_Init(&digest);
+    int accepted = visit(child, batch->volume, batch->depth + 1, &digest);
+    if (!close(child) && accepted) branch->valid = CC_SHA256_Final(branch->digest, &digest);
+}
+
+static int hash_branches(Batch *batch, size_t count, CC_SHA256_CTX *hash) {
+    if (count == 0) return 1;
+    dispatch_apply_f(count, DISPATCH_APPLY_AUTO, batch, scan_branch);
+    for (size_t i = 0; i < count; i++) {
+        if (!batch->children[i].valid) return 0;
+        CC_SHA256_Update(hash, batch->children[i].digest, CC_SHA256_DIGEST_LENGTH);
+    }
+    return 1;
+}
+
 static int visit(int fd, dev_t volume, unsigned depth, CC_SHA256_CTX *hash) {
     if (depth > 128) return 0;
     struct attrlist list = {
@@ -38,11 +76,20 @@ static int visit(int fd, dev_t volume, unsigned depth, CC_SHA256_CTX *hash) {
     char *bytes = malloc(capacity);
     if (!bytes) return 0;
     int ok = 1;
+    // Visit the subtrees in each checkout or artifact concurrently. Fold their digests in
+    // directory order, independent of worker completion order and buffer boundaries.
+    enum { width = 64 };
+    const int parallel = depth == 2;
+    Branch *branches = parallel ? malloc(width * sizeof(Branch)) : NULL;
+    if (parallel && !branches) { free(bytes); return 0; }
+    Batch batch = {fd, volume, depth, branches};
+    CC_SHA256_CTX children;
+    if (parallel) CC_SHA256_Init(&children);
     for (;;) {
         int count = getattrlistbulk(fd, &list, bytes, capacity, FSOPT_PACK_INVAL_ATTRS | FSOPT_ATTR_CMN_EXTENDED);
         if (count < 0) goto invalid;
         if (!count) break;
-        size_t position = 0;
+        size_t position = 0, used = 0;
         for (int i = 0; i < count; ++i) {
             size_t fixed = offsetof(Entry, lengthOfData);
             if (position % 4 || position > capacity - fixed) goto invalid;
@@ -68,6 +115,14 @@ static int visit(int fd, dev_t volume, unsigned depth, CC_SHA256_CTX *hash) {
             CC_SHA256_Update(hash, name, (CC_LONG)length);
             CC_SHA256_Update(hash, &row->device, (CC_LONG)(fixed - offsetof(Entry, device)));
             if (row->type == VDIR) {
+                if (parallel) {
+                    branches[used++].name = name;
+                    if (used == width) {
+                        if (!hash_branches(&batch, used, &children)) goto invalid;
+                        used = 0;
+                    }
+                    continue;
+                }
                 int child = openat(fd, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
                 if (child < 0) goto invalid;
                 int accepted = visit(child, volume, depth + 1, hash);
@@ -82,11 +137,18 @@ static int visit(int fd, dev_t volume, unsigned depth, CC_SHA256_CTX *hash) {
                 goto invalid;
             }
         }
+        if (!hash_branches(&batch, used, &children)) goto invalid;
+    }
+    if (parallel) {
+        uint8_t digest[CC_SHA256_DIGEST_LENGTH];
+        CC_SHA256_Final(digest, &children);
+        CC_SHA256_Update(hash, digest, sizeof(digest));
     }
     goto end;
 invalid:
     ok = 0;
 end:
+    free(branches);
     free(bytes);
     return ok;
 }
