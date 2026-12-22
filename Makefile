@@ -1,8 +1,17 @@
 SHELL = /bin/sh
 
-.PHONY: all test verify
+.PHONY: all test verify constants
 
 all: .build/recent
+
+constants: .build/constants
+
+.build/constants: Sources/Constants.swift
+	@mkdir -p .build
+	host="$$(dirname "$$(xcrun --sdk macosx --find swiftc)")/../lib/swift/host"; \
+	xcrun --sdk macosx swiftc -parse-as-library -swift-version 6 -warnings-as-errors \
+		-module-cache-path .build/syntax-modules -I "$$host" -L "$$host" \
+		-Xlinker -rpath -Xlinker "$$host" $< -o $@
 
 .build/Generation.o: Sources/Generation.c Sources/Generation.h
 	@mkdir -p .build
@@ -12,7 +21,7 @@ all: .build/recent
 	xcrun --sdk macosx swiftc -O -parse-as-library -module-cache-path .build/modules -whole-module-optimization \
 		-import-objc-header Sources/Generation.h $^ -o $@
 
-test: all
+test: all constants
 	/usr/bin/python3 -IsB -m unittest discover -s tests
 
 verify: test

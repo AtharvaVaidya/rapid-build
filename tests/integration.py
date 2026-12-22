@@ -64,6 +64,40 @@ class ProjectTests(unittest.TestCase):
         self.assertTrue(json.loads((state / "events.json").read_bytes()))
         self.assertEqual(files(Path(report["product"])), files(Path(control["product"])))
 
+    def test_constant_file_reuses_only_unchanged_objects(self):
+        config = self.project / "rapid.json"
+        doc = json.loads(config.read_bytes())
+        doc["incremental"] = []
+        metrics = self.folder / "Metrics.swift"
+        normal = json.dumps(doc)
+        doc["constantFiles"] = {"Components": str(metrics.relative_to(self.project))}
+        config.write_text(json.dumps(doc))
+        first = self.build()
+        self.assertEqual(first["constant_files"]["Components"], "prepared")
+        original = files(Path(first["product"]))
+        stamp = metrics.stat()
+        metrics.write_text(metrics.read_text().replace("12", "18"))
+        os.utime(metrics, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+        changed = self.build()
+        self.assertEqual(changed["constant_files"]["Components"], "reused siblings")
+        self.assertEqual(changed["compiled_units"], ["Components"])
+        self.assertNotEqual(original["Counter"], files(Path(changed["product"]))["Counter"])
+        events = json.loads((self.data / "Rapid.noindex/events.json").read_bytes())
+        work = [row["job"] for row in events if row["job"].startswith("Components.")]
+        self.assertEqual(work, ["Components.constants"])
+        # The control uses the original, unprojected compiler path.
+        config.write_text(normal)
+        self.assert_matches_clean(changed)
+        config.write_text(json.dumps(doc))
+        self.title.write_text('func title() -> String { "New label" }\n')
+        sibling = self.build()
+        self.assertEqual(sibling["constant_files"]["Components"], "prepared")
+        self.assert_matches_clean(sibling)
+        metrics.write_text(metrics.read_text().replace("18", "20 + 1"))
+        general = self.build()
+        self.assertEqual(general["constant_files"], {})
+        self.assert_matches_clean(general)
+
     def test_edits_keep_matching_the_clean_product(self):
         first = self.build()
         self.assertEqual(self.build()["cache"], "local")

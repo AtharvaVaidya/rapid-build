@@ -198,6 +198,8 @@ class Compiler:
 
     def frontend(self, name, files=None, part="module", *, emit_module=False):
         cmd = self.commands[name].copy()
+        if name in self.constants and part != "constants":
+            self.constants[name].redirect(cmd, self.root / name / "files.json")
         whole = (files is not None and len(files) == len(self.objects[name])
                  and name not in self.primary_modules)
         if emit_module and (not whole or name not in self.modules or name in self.headers):
@@ -339,7 +341,8 @@ class Compiler:
         for task in self.build.tasks[name][:1]:
             task.result()
         if name in self.modules and name not in self.build.units.hits:
-            self.frontend(name)
+            if name not in self.constants or not self.constants[name].restored:
+                self.frontend(name)
         self.build.units.finish_interface(name, self)
 
     def execute(self):

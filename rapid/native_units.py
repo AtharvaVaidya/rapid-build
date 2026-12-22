@@ -295,9 +295,14 @@ class Units:
             folder.mkdir()
             for part, source in self.pieces(name, compiler).items():
                 clone(source, folder / part)
-            return {"module": name, "imports": alias}
+            record = {"module": name, "imports": alias}
+            if name in compiler.constants:
+                record["constants"] = compiler.constants[name].signature
+            return record
         alias = self.import_key(name, compiler)
         self.write("modules", self.keys[name], pack)
+        if name in compiler.constants:
+            compiler.constants[name].save(self.keys[name])
         if not self.build.tool.release and self.build.tool.destination == "simulator":
             directory = self.local / "lookup"
             if directory.is_symlink():
@@ -325,7 +330,9 @@ class Units:
                     task.result()
                 drivers = {k: task.result() for k, task in jobs.items()}
                 imports = import_task.result() if import_task else {"used": False}
-        return {"incremental": drivers, "imports": imports,
+        constants = {name: "reused siblings" if primary.restored else "prepared"
+                     for name, primary in compiler.constants.items() if name in pending}
+        return {"incremental": drivers, "imports": imports, "constant_files": constants,
                 "asset_hit": self.asset_hit, "reused": len(self.hits), "unchanged_imports": sorted(self.unchanged_imports), "compiled_units": pending,
                 "relinked": sorted(self.linked), "reused_links": sorted(self.saved_links),
                 "unit_lookup": self.lookup, "unit_save": time.monotonic() - start}

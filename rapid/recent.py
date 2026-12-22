@@ -74,6 +74,9 @@ def write_receipt(args, compiler, files, report):
               Path("/System/Library/CoreServices/SystemVersion.plist")]
     if args.config:
         pinned.append(args.config)
+    if CONFIG.get("constantFiles"):
+        from constants import checker
+        pinned.append(checker())
     product = args.products.store.products / report["key"] / source.name
     receipt = product.parent / "receipt.json"
     pinned.extend([receipt, cache / (source.parent.name + "-" + source.name + ".json")])

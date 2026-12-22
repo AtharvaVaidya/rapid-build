@@ -9,6 +9,7 @@ from heapq import heappop, heappush
 from pathlib import Path
 
 from batches import partition, translation_units
+from constants import candidates
 from incremental import configured as incremental_modules, compile_objects
 from prefetch import framework_probes
 from project import CONFIG, ROOT
@@ -70,6 +71,7 @@ def compile_jobs(compiler):
     graph.update(compiler.graph.entry)
     hits = compiler.build.units.hits
     incremental = incremental_modules(compiler)
+    compiler.constants = candidates(compiler, incremental)
     configured = CONFIG.get("batches", {})
     weights = {}
     for path, weight in CONFIG.get("sourceWeights", {}).items():
@@ -83,6 +85,12 @@ def compile_jobs(compiler):
         # keeps its full dependency list and issues its own imports.
         before = tuple(("interface", item) for item in libraries)
         result["imports", name] = Job(before, partial(warm_sdk, compiler, name, libraries), 150)
+
+    def batch_count(name, sources):
+        count = 1 if compiler.tool.release else configured.get(name, min(6, (len(sources) + 23) // 24))
+        if type(count) is not int or not 1 <= count <= 64:
+            raise ValueError(f"Invalid batch count in {name}")
+        return min(len(sources), count)
 
     def cost(sources):
         # Generated sources might still be in flight. Account for ordinary files
@@ -103,7 +111,12 @@ def compile_jobs(compiler):
         if name in hits:
             return
         inputs(name)
-        if files is None:
+        if name in compiler.constants:
+            primary = compiler.constants[name]
+            if primary.restored or not primary.groups[part]:
+                return
+            files = primary.groups[part]
+        elif files is None:
             files = partition(list(compiler.objects[name]), count, weights)[part]
         compiler.frontend(name, files, part)
 
@@ -131,6 +144,12 @@ def compile_jobs(compiler):
         if (name in compiler.objects and name not in hits and imports and compiler.build.units.cutoff):
             result["lookup", name] = Job(imports, partial(compiler.build.units.check_imports, name, compiler))
             imports = (("lookup", name),)
+        primary = compiler.constants.get(name)
+        if primary:
+            count = batch_count(name, compiler.objects[name])
+            result["prepare", name] = Job(imports, partial(primary.prepare, compiler, name, count, weights), 80)
+            imports = (("prepare", name),)
+            result["constants", name] = Job(imports, partial(primary.emit, compiler, name), 100)
         interface = 1
         if name in compiler.modules and name not in hits:
             interface = 24 + cost(compiler.objects[name]) // 60000
@@ -148,21 +167,20 @@ def compile_jobs(compiler):
             for i, batch in enumerate(translation_units(sources, c_width)):
                 result["object", name, i] = Job(imports, partial(clang, name, batch), 1 + len(batch) // 3)
         else:
-            count = 1 if compiler.tool.release else configured.get(name, min(6, (len(sources) + 23) // 24))
-            if type(count) is not int or not 1 <= count <= 64:
-                raise ValueError(f"Invalid batch count in {name}")
-            count = min(len(sources), count)
+            count = batch_count(name, sources)
             if name in incremental:
                 width = min(count, compiler.build.args.jobs)
                 weight = 24 + cost(sources) // (12000 * width) + len(sources) * 6 // width
                 result["object", name, 0] = Job(imports, partial(compile_objects, compiler, name, width), weight)
                 continue
-            if (count == 1 and name in compiler.modules and name not in compiler.headers
+            if (count == 1 and not primary and name in compiler.modules and name not in compiler.headers
                     and name not in compiler.primary_modules and not compiler.tool.release
                     and compiler.tool.destination == "simulator"):
                 result["interface", name] = Job(imports, partial(emit_module_and_objects, name), interface + 8)
                 continue
-            groups = partition(list(sources), count, weights) if count > 1 and not compiler.build.tasks[name] else None
+            groups = None
+            if count > 1 and not primary and not compiler.build.tasks[name]:
+                groups = partition(list(sources), count, weights)
             for i in range(count):
                 files = groups[i] if groups else None
                 size = cost(files) if files else cost(sources) // count

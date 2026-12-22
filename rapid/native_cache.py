@@ -44,6 +44,9 @@ def mirror_stamp(path, state):
 
 def implementation():
     files = [*HERE.glob("*.py"), *(HERE.parent / "Sources").glob("*.*")]
+    if CONFIG.get("constantFiles"):
+        from constants import checker
+        files.append(checker())
     return digest(packed([(f.name, digest(f.read_bytes())) for f in sorted(files) if f.is_file()]))
 
 

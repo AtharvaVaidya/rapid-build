@@ -30,6 +30,14 @@ bin/rapid build -project /path/to/App.xcodeproj -scheme App --packages /path/to/
 - `-jobs N` controls the scheduler. By default the driver recompiles a changed Swift module as a unit. The optional `incremental` list enables isolated primary file jobs for named package modules in simulator Debug builds. The compiler may schedule affected files in addition to those edited.
 - `--cold` bypasses all earlier project products, module outputs and generated imports. It leaves the app and build trace in the output directory and skips writing disposable cache entries. It still uses the installed SDK, existing packages and normal filesystem caches. Build timing excludes installing the app and displaying the first frame.
 
+### Editing shared constants
+
+For simulator Debug builds, run `make constants` once and add `"constantFiles": {"Components": "Library/Sources/Components/Metrics.swift"}` to the example configuration. Remove `Components` from `incremental` to use this option. Each entry selects one file in a package module.
+
+Rapid compiles that file from the original source. While compiling the interface and sibling files it puts the same values in private function bodies. This keeps values out of the serialized declarations. A same-width edit to a decimal integer can then reuse the other objects. Check `constant_files` in the JSON result for the decision.
+
+The syntax check accepts simple enums and numeric extensions with explicitly typed `static let` properties of type `CGFloat` or `Double`. Other files use ordinary compilation. Changes to the declaration, other sources, compiler inputs or job grouping prevent sibling reuse. Compare the resulting app against a clean build with this option removed when adopting it.
+
 ## Boundaries
 
 Use projects with Swift app targets, ordinary package targets, supported framework dependencies and standard resources. Project settings support is partial. In particular, custom build phases, package plugins, user-defined macro targets, custom package traits and dependency overrides can require the full development toolchain. Package manifests must describe a stable graph from their declared inputs.
