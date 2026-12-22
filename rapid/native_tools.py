@@ -8,7 +8,7 @@ import plistlib
 import subprocess
 import time
 
-from inputs import PLATFORMS, atomic_json, plugin_paths, toolchain
+from inputs import PLATFORMS, atomic_bytes, atomic_json, plugin_paths, toolchain
 from project import CONFIG
 
 
@@ -42,6 +42,7 @@ class Tools:
     def __init__(self, state, destination="simulator", configuration="Debug"):
         self.layout_options = layout_options(CONFIG, destination, configuration)
         self.state = state
+        self.diagnostics = state / "diagnostics"
         self.info = toolchain(destination, configuration)
         self.destination = destination
         self.configuration = configuration
@@ -94,17 +95,17 @@ class Tools:
         self.events.append({"job": label, "start": start - self.start, "seconds": time.monotonic() - start,
                             "exit": result.returncode})
         if result.returncode:
-            folder = self.state / "diagnostics"
+            folder = self.diagnostics
             if folder.is_symlink():
                 raise ValueError("Unexpected diagnostics folder")
             folder.mkdir(exist_ok=True)
             log = folder / (label + ".log")
             if log.is_symlink():
                 raise ValueError("Unexpected diagnostics link")
-        if result.stderr or result.returncode:
-            log.write_bytes(result.stderr + (result.stdout if result.returncode else b""))
-        if result.returncode:
+            atomic_bytes(log, result.stderr + result.stdout)
             raise ValueError(f"Failed {label} ({result.returncode}), see {log}")
+        if result.stderr:
+            log.write_bytes(result.stderr)
         return result.stdout
 
     def manifest(self, args, out):

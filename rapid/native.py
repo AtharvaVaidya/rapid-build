@@ -74,6 +74,9 @@ def select(args, version):
 def compile_product(args, state):
     started = time.monotonic()
     tool = Tools(state, args.destination, args.configuration)
+    if args.cold:
+        # The private compiler state disappears before the caller reads failures.
+        tool.diagnostics = args.data / "Rapid.noindex" / "diagnostics"
     selected = select(args, tool.version)
     tool.layout_options = layout_options(CONFIG, args.destination, args.configuration)
     # The resolved target and root inventory are part of every artifact key.

@@ -121,7 +121,15 @@ class ProjectTests(unittest.TestCase):
         product = Path(self.build()["product"])
         expected = files(product)
         self.title.write_text("func title(\n")
-        self.assertIn("diagnostics", self.build(expect_failure=True))
+        for cold in (False, True):
+            error = self.build(cold=cold, expect_failure=True)
+            self.assertIn("diagnostics", error)
+            log = Path(error.strip().split(", see ")[-1])
+            self.assertTrue(log.is_relative_to(self.work))
+            self.assertIn("error:", log.read_text())
+            if cold:
+                self.assertEqual(log.parent.parent.name, "Rapid.noindex")
+                self.assertFalse(list(log.parent.parent.glob("cold-*")))
         self.assertEqual(files(product), expected)
         self.assertFalse((self.data / "Rapid.noindex/entries/txn-active").exists())
         self.title.write_text('func title() -> String { "Repaired" }\n')
