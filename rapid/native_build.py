@@ -83,14 +83,23 @@ def assemble(tool, graph, args, products):
         imports = pool.submit(build.units.prepare_imports, compiler)
         modules = pool.submit(build.units.prepare_modules)
         if not build.units.restore_assets():
-            build.stage(pool)
+            build.stage(pool, archives=args.pair != "send")
         compiler.plan_sources(modules.result())
         build.units.bind_imports(compiler, imports.result())
-        compiler.execute()
+        pair = compiler.execute()
+        if args.pair:
+            for tasks in build.tasks.values():
+                for task in tasks:
+                    task.result()
+    if args.pair == "send":
+        products.unchanged()
+        return pair
     expected = getattr(args, "expect_links", None)
     evidence = {}
     if compiler.primary_modules or expected is not None:
         evidence = dict(link_digest=executable_stamp(build.app, compiler, expected),
                         primary_modules=sorted(compiler.primary_modules))
     result = build.units.publish(compiler)
+    if pair:
+        result["pair"] = pair
     return dict(product=str(build.app), source_count=sum(len(v) for v in build.sources.values()), **result, **evidence)

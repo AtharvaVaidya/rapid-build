@@ -75,6 +75,9 @@ def select(args, version):
 def compile_product(args, state, defer=None):
     started = time.monotonic()
     tool = Tools(state, args.destination, args.configuration)
+    if args.pair:
+        from pairing import tool_identity
+        args.pair_tools = args.pair_pool.submit(lambda: dict(tool_identity(tool.info["tools"])))
     if args.cold:
         # The private compiler state disappears before the caller reads failures.
         tool.diagnostics = args.data / "Rapid.noindex" / "diagnostics"
@@ -119,6 +122,8 @@ def compile_product(args, state, defer=None):
             from native_build import assemble
             covered(graph, products.files, args.target)
             data.update(assemble(tool, graph, args, products))
+            if args.pair == "send":
+                return data
             product = Path(data["product"])
             if product.parent != work:
                 raise ValueError("Unexpected work directory")
@@ -145,6 +150,8 @@ def build(args):
     def run(state):
         # Join even on exceptions before releasing the lock or deleting cold state.
         with ThreadPoolExecutor(1) as pool:
+            if args.pair:
+                args.pair_pool = pool
             return prepare(state, pool)
 
     def prepare(state, pool):
@@ -163,7 +170,7 @@ def build(args):
                 atomic_bytes(cache / "events.json", log.read_bytes())
         report.update(destination=args.destination, configuration=args.configuration,
                       build_service="denied", cold=args.cold)
-        if not args.plan:
+        if not args.plan and args.pair != "send":
             source = Path(report["product"])
             folder = args.configuration + "-" + PLATFORMS[args.destination].lower()
             report["product"] = str(publish(args.data, source, folder, report["key"], cleanup))
@@ -172,7 +179,7 @@ def build(args):
                 write_receipt(args, args.products.compiler, args.products.files, report)
         return report
 
-    with exclusive(cache / "build.lock"):
+    with exclusive(cache / "build.lock", wait=not args.pair):
         if args.cold:
             with tempfile.TemporaryDirectory(dir=cache, prefix="cold-") as fresh:
                 return run(Path(fresh))

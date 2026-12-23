@@ -26,13 +26,16 @@ def checked_dir(path):
 
 
 @contextlib.contextmanager
-def exclusive(path):
+def exclusive(path, *, wait=True):
     fd = os.open(path, os.O_WRONLY | os.O_NOFOLLOW | os.O_CREAT | os.O_NONBLOCK, 0o600)
     with os.fdopen(fd, "w") as lock:
         meta = os.fstat(lock.fileno())
         if not stat.S_ISREG(meta.st_mode) or meta.st_uid != os.getuid() or meta.st_nlink != 1:
             raise ValueError("Invalid build lock")
-        fcntl.flock(lock, fcntl.LOCK_EX)
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX if wait else fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise ValueError("Build directory in use. Give each worker a separate directory") from exc
         yield
 
 

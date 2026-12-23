@@ -20,10 +20,14 @@ class Job:
     requires: tuple
     perform: object
     weight: int = 1
+    outputs: object = None
 
 
-def schedule(jobs, capacity):
+def schedule(jobs, capacity, incoming=None):
     """Prefer actions that unlock the longest remaining chain. Never exceed the job limit."""
+    incoming = incoming or {}
+    if not incoming.keys() <= jobs.keys():
+        raise ValueError("Unknown incoming job")
     deps = {k: job.requires for k, job in jobs.items()}
     order = tuple(TopologicalSorter(deps).static_order())
     if len(order) != len(jobs):
@@ -39,17 +43,24 @@ def schedule(jobs, capacity):
         try:
             while queue.is_active():
                 for key in queue.get_ready():
-                    heappush(ready, (-cost[key], key))
-                while ready and len(pending) < capacity:
+                    if key in incoming:
+                        pending[incoming[key]] = key
+                    else:
+                        heappush(ready, (-cost[key], key))
+                # Waiting for a peer must never occupy a local compiler slot.
+                free = capacity - sum(key not in incoming for key in pending.values())
+                while ready and free:
                     _, key = heappop(ready)
                     pending[pool.submit(jobs[key].perform)] = key
+                    free -= 1
                 finished, _ = wait(pending, return_when=FIRST_COMPLETED)
                 for task in finished:
                     task.result()
                     queue.done(pending.pop(task))
         except BaseException:
-            for task in pending:
-                task.cancel()
+            for task, key in pending.items():
+                if key not in incoming:
+                    task.cancel()
             raise
 
 
@@ -107,17 +118,33 @@ def compile_jobs(compiler):
         for generated in compiler.build.tasks[name][:1]:
             generated.result()
 
+    def batch_files(name, files, part, count):
+        inputs(name)
+        if files is None:
+            return partition(list(compiler.objects[name]), count, weights)[part]
+        return files
+
+    def objects(name, files, part, count):
+        return [compiler.objects[name][source] for source in batch_files(name, files, part, count)]
+
+    def interface_files(name, combined=False):
+        inputs(name)
+        paths = [compiler.imports / (name + ".swiftmodule")]
+        if combined:
+            paths.extend(compiler.objects[name].values())
+        return paths
+
     def emit(name, files, part, count):
         if name in hits:
             return
-        inputs(name)
         if name in compiler.constants:
+            inputs(name)
             primary = compiler.constants[name]
             if primary.restored or not primary.groups[part]:
                 return
             files = primary.groups[part]
-        elif files is None:
-            files = partition(list(compiler.objects[name]), count, weights)[part]
+        else:
+            files = batch_files(name, files, part, count)
         compiler.frontend(name, files, part)
 
     def emit_module_and_objects(name):
@@ -153,7 +180,8 @@ def compile_jobs(compiler):
         interface = 1
         if name in compiler.modules and name not in hits:
             interface = 24 + cost(compiler.objects[name]) // 60000
-        result["interface", name] = Job(imports, partial(compiler.interface, name), interface)
+        outputs = partial(interface_files, name) if name in compiler.modules and name not in compiler.headers else None
+        result["interface", name] = Job(imports, partial(compiler.interface, name), interface, outputs)
         if name in hits or name not in compiler.objects:
             continue
         imports_cache = compiler.build.units.imports
@@ -176,7 +204,8 @@ def compile_jobs(compiler):
             if (count == 1 and not primary and name in compiler.modules and name not in compiler.headers
                     and name not in compiler.primary_modules and not compiler.tool.release
                     and compiler.tool.destination == "simulator"):
-                result["interface", name] = Job(imports, partial(emit_module_and_objects, name), interface + 8)
+                result["interface", name] = Job(imports, partial(emit_module_and_objects, name),
+                                                interface + 8, partial(interface_files, name, True))
                 continue
             groups = None
             if count > 1 and not primary and not compiler.build.tasks[name]:
@@ -185,5 +214,6 @@ def compile_jobs(compiler):
                 files = groups[i] if groups else None
                 size = cost(files) if files else cost(sources) // count
                 weight = 10 + min(85, size // 12000)
-                result["object", name, i] = Job(imports, partial(emit, name, files, i, count), weight)
+                outputs = partial(objects, name, files, i, count) if name in compiler.modules else None
+                result["object", name, i] = Job(imports, partial(emit, name, files, i, count), weight, outputs)
     return result

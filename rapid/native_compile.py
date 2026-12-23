@@ -353,7 +353,15 @@ class Compiler:
 
     def execute(self):
         width = self.build.args.jobs
-        schedule(compile_jobs(self), width)
+        jobs = compile_jobs(self)
+        if self.build.args.pair:
+            from pairing import execute
+            report = execute(self, jobs, width)
+            if self.build.args.pair == "send":
+                return report
+        else:
+            report = None
+            schedule(jobs, width)
         with ThreadPoolExecutor(width) as workers:
             if self.tool.destination == "device":
                 packages = [n for n in self.objects if n not in self.entries]
@@ -361,3 +369,4 @@ class Compiler:
             self.build.bundles()
             for task in [workers.submit(self.link, n) for n in self.entries]:
                 task.result()
+        return report

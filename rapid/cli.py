@@ -28,6 +28,11 @@ def options(argv):
     p.add_argument("-jobs", type=int, default=min(os.cpu_count() or 1, 18), metavar="N")
     p.add_argument("--config", type=Path, help="Optional project description for custom layouts")
     p.add_argument("--cold", action="store_true", help="Start with empty build and import caches")
+    roles = p.add_mutually_exclusive_group()
+    roles.add_argument("--send-objects", dest="pair", action="store_const", const="send",
+                       help="Stream part of a cold simulator build to a trusted peer on stdout")
+    roles.add_argument("--receive-objects", dest="pair", action="store_const", const="receive",
+                       help="Read matching compiler outputs on stdin during a cold simulator build")
     p.add_argument("--repair", action="store_true", help="Set aside the local cache and rebuild from source")
     p.add_argument("--json", action="store_true", help="Write a machine-readable build receipt")
     p.add_argument("--version", action="version", version="Rapid 0.1-dev")
@@ -44,6 +49,13 @@ def options(argv):
     args.plan = actions == ["plan"]
     if args.repair and (args.plan or args.cold):
         p.error("Use --repair for a regular build")
+    if args.pair:
+        if not args.cold or args.plan or args.destination != "simulator" or args.configuration != "Debug":
+            p.error("Paired builds require --cold, Debug, a simulator and the build action")
+        if args.config:
+            p.error("Paired builds use automatic project discovery")
+        if args.pair == "send" and args.json:
+            p.error("The sender writes binary data to stdout")
     if not args.project:
         matches = sorted(Path.cwd().glob("*.xcodeproj"))
         if len(matches) != 1:
@@ -88,10 +100,17 @@ def main(start):
         os.environ.update(RAPID_CONFINED="1", RAPID_STARTED=str(start))
         os.execv("/usr/bin/sandbox-exec", ["sandbox-exec", "-p", profile(args.data),
                                            sys.executable, "-ISB", str(Path(__file__).with_name("boot.py").resolve()), *sys.argv[1:]])
+    if args.pair and (sys.stdout if args.pair == "send" else sys.stdin).isatty():
+        raise ValueError("Use a pipe to connect two trusted builds")
     from native import build, check_profile
     check_profile()
     report = build(args)
     report["total"] = time.monotonic() - float(os.environ.get("RAPID_STARTED", start))
+    if args.pair == "send":
+        # A receiver can only publish after the entire build and cleanup succeeded.
+        sys.stdout.buffer.write(report["seal"])
+        sys.stdout.buffer.flush()
+        return
     if args.json or args.plan:
         print(json.dumps(report, sort_keys=True))
     else:

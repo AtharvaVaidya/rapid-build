@@ -64,6 +64,40 @@ class ProjectTests(unittest.TestCase):
         self.assertTrue(json.loads((state / "events.json").read_bytes()))
         self.assertEqual(files(Path(report["product"])), files(Path(control["product"])))
 
+    def test_split_build_matches_and_rejects_changed_sources(self):
+        expected = self.build(cold=True, configured=False)
+        cmd = [ROOT / "bin/rapid", "build", "--cold", "-project", "Counter.xcodeproj",
+               "-scheme", "Counter", "-jobs", "4", "-derivedDataPath"]
+        remote = self.work / "remote"
+        local = self.work / "local"
+        run = dict(cwd=self.project, env=self.env, capture_output=True, timeout=90)
+        send = subprocess.run([*cmd, remote, "--send-objects"], **run)
+        self.assertEqual(send.returncode, 0, send.stderr)
+        self.assertFalse(list(remote.rglob("*.app")))
+        self.assertFalse(list(remote.rglob("cold-*")))
+
+        def collect(data):
+            return subprocess.run([*cmd, local, "--receive-objects", "--json"], input=data, **run)
+
+        result = collect(send.stdout)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        report = json.loads(result.stdout)
+        self.assertTrue(report["pair"]["groups"])
+        self.assertEqual(report["pair"]["bytes"], len(send.stdout))
+        product = Path(report["product"])
+        baseline = files(Path(expected["product"]))
+        self.assertEqual(files(product), baseline)
+
+        for packet in (send.stdout[:-1], send.stdout + b"x"):
+            self.assertNotEqual(collect(packet).returncode, 0)
+            self.assertEqual(files(product), baseline)
+        self.title.write_text(self.title.read_text() + "\n// A different source revision\n")
+        rejected = collect(send.stdout)
+        self.assertNotEqual(rejected.returncode, 0)
+        self.assertIn(b"Different build inputs", rejected.stderr)
+        self.assertEqual(files(product), baseline)
+        self.assertFalse(list(local.rglob("cold-*")))
+
     def test_constant_file_reuses_only_unchanged_objects(self):
         config = self.project / "rapid.json"
         doc = json.loads(config.read_bytes())

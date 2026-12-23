@@ -91,7 +91,7 @@ class Tools:
 
     def run(self, label, args, log, cwd=None, *, speculative=False):
         start = time.monotonic()
-        result = subprocess.run(args, cwd=cwd, capture_output=True)
+        result = subprocess.run(args, cwd=cwd, stdin=subprocess.DEVNULL, capture_output=True)
         self.events.append({"job": label, "start": start - self.start, "seconds": time.monotonic() - start,
                             "exit": result.returncode})
         if speculative and result.returncode == 1 and "-typecheck" in args:

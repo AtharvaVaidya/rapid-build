@@ -30,6 +30,18 @@ bin/rapid build -project /path/to/App.xcodeproj -scheme App --packages /path/to/
 - `-jobs N` controls the scheduler. By default the driver recompiles a changed Swift module as a unit. The optional `incremental` list enables isolated primary file jobs for named package modules in simulator Debug builds. The compiler may schedule affected files in addition to those edited.
 - `--cold` bypasses all earlier project products, module outputs and generated imports. It leaves the app and build trace in the output directory and skips writing disposable cache entries. It still uses the installed SDK, existing packages and normal filesystem caches. Build timing excludes installing the app and displaying the first frame.
 
+### Split a cold build between two Macs
+
+Use two trusted machines with the same toolchain, Rapid version, checkout and offline packages at identical absolute paths. Each needs its own private output directory. With `bin/rapid` on both paths, run this from the receiving machine.
+
+```sh
+set -o pipefail
+ssh -T builder 'cd /work/App && rapid build -project App.xcodeproj -scheme App --packages /work/packages --cold --send-objects' |
+  rapid build -project /work/App/App.xcodeproj -scheme App --packages /work/packages --cold --receive-objects --json
+```
+
+Both machines plan the Debug simulator build independently. The sender reserves stdout for compiler outputs. The receiver checks the inputs, each object group and the generated sources before publishing the app. A broken pipe or mismatch fails the build. Use an authenticated connection to a trusted peer because the transferred files contain executable code. This mode requires automatic project discovery and at least one eligible package module.
+
 ### Editing shared constants
 
 For simulator Debug builds, run `make constants` once and add `"constantFiles": {"Components": "Library/Sources/Components/Metrics.swift"}` to the example configuration. Remove `Components` from `incremental` to use this option. Each entry selects one file in a package module.
