@@ -367,6 +367,10 @@ class Compiler:
                 packages = [n for n in self.objects if n not in self.entries]
                 self.package_outputs = dict(workers.map(self.combine, packages))
             self.build.bundles()
-            for task in [workers.submit(self.link, n) for n in self.entries]:
+            links = [workers.submit(self.link, n) for n in self.entries]
+            # Linkers use objects and framework paths, never the compiler's import cache.
+            if self.build.units.imports:
+                self.build.units.imports.retire_clone()
+            for task in links:
                 task.result()
         return report

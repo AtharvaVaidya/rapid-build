@@ -143,6 +143,8 @@ class ProjectTests(unittest.TestCase):
             os.utime(self.title, ns=(meta.st_atime_ns, meta.st_mtime_ns))
             edited = self.build()
             self.assertEqual(edited["incremental"]["Components"]["compiled"], 1, edited)
+            self.assertTrue(edited["asset_hit"])
+            self.assertEqual(edited["imports"]["offered"], first["imports"]["published"])
             self.assertEqual(edited["relinked"], ["Counter"])
             self.assertEqual(edited["compiled_units"], ["Components"])
             current = files(Path(edited["product"]))

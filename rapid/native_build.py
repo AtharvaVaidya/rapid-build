@@ -48,14 +48,17 @@ class Assembly:
         for tasks in self.tasks.values():
             for task in tasks:
                 task.result()
-        if not self.units.asset_hit:
-            for name, entry in self.graph.project.entries.items():
-                for lib in self.graph.entry[name]:
-                    node = self.graph.targets[lib]
-                    if node.resources:
-                        bundle = node.bundle + ".bundle"
-                        copy(self.products / bundle, self.template / entry.path / bundle)
-            runtime_modes(self.template)
+        if self.units.asset_hit:
+            # The template is already a private copy of the checked resource tree.
+            self.template.rename(self.app)
+            return
+        for name, entry in self.graph.project.entries.items():
+            for lib in self.graph.entry[name]:
+                node = self.graph.targets[lib]
+                if node.resources:
+                    bundle = node.bundle + ".bundle"
+                    copy(self.products / bundle, self.template / entry.path / bundle)
+        runtime_modes(self.template)
         clone(self.template, self.app)
 
 

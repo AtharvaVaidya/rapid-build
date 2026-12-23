@@ -93,6 +93,37 @@ class PrefetchTests(unittest.TestCase):
         self.assertFalse(work.exists())
         self.assertFalse(self.tool.prefetched)
 
+    def test_retire_only_private_import_clones_and_keep_statistics(self):
+        def store():
+            return ImportStore(self.state, ["fixture"])
+
+        with transaction(self.state) as work:
+            writer = store()
+            writer.open(work / "pcm", populate=True)
+            module = writer.cache / "context/Widget.pcm"
+            module.parent.mkdir()
+            module.write_bytes(b"compiled")
+            writer.retire_clone()
+            self.assertEqual(writer.finish()["published"], 1)
+        with transaction(self.state) as work:
+            reader = store()
+            self.assertEqual(reader.open(work / "pcm", populate=False), [])
+            self.assertEqual(module.read_bytes(), b"compiled")
+            module.with_name("Extra.pcm").write_bytes(b"generated")
+            reader.retire_clone()
+            reader.retire_clone()
+            self.assertFalse(reader.cache.exists())
+            self.assertEqual(reader.finish()["offered"], 1)
+            self.assertEqual(reader.finish()["generated_pcm"], 1)
+            self.assertEqual(reader.finish()["published"], 0)
+            self.assertEqual(list(reader.validate()["files"]), ["context/Widget.pcm"])
+        with transaction(self.state) as work:
+            overlay = store()
+            self.assertIn("-vfsoverlay", overlay.open(work / "alternate", populate=False))
+            overlay.retire_clone()
+            self.assertTrue(overlay.cache.is_dir())
+            self.assertEqual(overlay.finish()["generated_pcm"], 0)
+
     def test_refuse_aliases_and_late_cache_hits(self):
         store = ImportStore(self.state, ["fixture"])
         pcm = self.state / "pcm"

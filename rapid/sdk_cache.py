@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from contextlib import nullcontext
 from pathlib import Path
+import shutil
 import tempfile
 import time
 
@@ -48,6 +49,7 @@ class ImportStore:
         start = time.monotonic()
         self.cache = cache
         self.in_place = False
+        self._retired = None
         flags = []
         if prefetched:
             if cache.is_symlink() or not cache.is_dir() or self.source.exists() or self.source.is_symlink():
@@ -85,9 +87,19 @@ class ImportStore:
         self.setup = time.monotonic() - start
         return flags
 
+    def retire_clone(self):
+        """Discard only a transaction's private import clone after the last compile."""
+        if self.cache is None or not self.in_place or self.write or self._retired is not None:
+            return
+        stats = self.finish()
+        shutil.rmtree(self.cache)
+        self._retired = stats
+
     def finish(self):
         if self.cache is None:
             return {"used": False}
+        if self._retired is not None:
+            return self._retired
         start = time.monotonic()
         built = list(self.cache.glob("*/*.pcm"))
         published = 0
