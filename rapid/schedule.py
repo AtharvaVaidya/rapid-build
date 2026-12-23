@@ -10,6 +10,7 @@ from pathlib import Path
 
 from batches import partition, translation_units
 from constants import candidates
+from early_link import attach
 from incremental import configured as incremental_modules, compile_objects
 from prefetch import framework_probes
 from project import CONFIG, ROOT
@@ -216,4 +217,5 @@ def compile_jobs(compiler):
                 weight = 10 + min(85, size // 12000)
                 outputs = partial(objects, name, files, i, count) if name in compiler.modules else None
                 result["object", name, i] = Job(imports, partial(emit, name, files, i, count), weight, outputs)
+    attach(compiler, result, incremental)
     return result

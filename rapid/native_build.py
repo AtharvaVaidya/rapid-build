@@ -5,6 +5,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 import stat
 
+from early_link import remember
 from inputs import clone, digest, packed
 from native_assets import Resources, copy
 from native_compile import Compiler
@@ -103,6 +104,8 @@ def assemble(tool, graph, args, products):
         evidence = dict(link_digest=executable_stamp(build.app, compiler, expected),
                         primary_modules=sorted(compiler.primary_modules))
     result = build.units.publish(compiler)
+    remember(compiler)
+    result["early_links"] = sorted(compiler.used_early)
     if pair:
         result["pair"] = pair
     return dict(product=str(build.app), source_count=sum(len(v) for v in build.sources.values()), **result, **evidence)

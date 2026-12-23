@@ -290,6 +290,21 @@ class ProjectTests(unittest.TestCase):
                 self.assertEqual(job["early"], early)
                 self.assert_matches_clean(edited)
 
+    def test_early_link_does_not_suppress_client_rebuilds(self):
+        config = self.project / "rapid.json"
+        settings = json.loads(config.read_bytes())
+        settings["earlyLink"] = True
+        config.write_text(json.dumps(settings))
+        self.assertEqual(self.build()["early_links"], [])
+        self.title.write_text('func title() -> String { "Second" }\n')
+        edited = self.build()
+        self.assert_matches_clean(edited)
+        self.title.write_text('func title() -> String { "Third" }\npublic let newValue = 12\n')
+        changed = self.build()
+        self.assertIn("Counter", changed["compiled_units"])
+        self.assertEqual(changed["early_links"], [])
+        self.assert_matches_clean(changed)
+
     def test_early_primary_keeps_dependency_scheduling_and_recovers(self):
         config = self.project / "rapid.json"
         settings = json.loads(config.read_bytes())

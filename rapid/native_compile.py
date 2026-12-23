@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import shlex
 
+from early_link import accept
 from inputs import atomic_bytes, clone, digest
 from schedule import compile_jobs, schedule
 from native_assets import minimum
@@ -142,6 +143,8 @@ class Compiler:
         self.commands = {}
         self.objects = {}
         self.package_outputs = {}
+        self.early = {}
+        self.used_early = set()
         self.names = {}
 
     def plan_sources(self, prepared):
@@ -330,7 +333,7 @@ class Compiler:
 
     def link(self, name):
         spec = self.link_spec(name)
-        if self.build.units.restore_link(name, spec):
+        if self.build.units.restore_link(name, spec) or accept(self, name, spec):
             return
         objects = []
         for lib in spec["units"]:
