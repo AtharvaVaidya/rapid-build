@@ -8,13 +8,14 @@ from pathlib import Path
 import tempfile
 import time
 
+from catalog import Catalog
 from inputs import ROOT, atomic_json, clone, digest, packed, read_json, scope
 from incremental import save as save_driver_job, statistics
 from sdk_cache import ImportStore
 from store import tree, stream_hash, verify_trees
 
 
-def fingerprints(graph, products):
+def fingerprints(graph, products, images=None):
     """Bind every action to the ordered inputs it reads and to the transitive keys of its producers."""
     spec = {**graph.targets, **graph.project.entries}
     deps = {n: v.dependencies for n, v in graph.targets.items()}
@@ -36,6 +37,8 @@ def fingerprints(graph, products):
             files.append((relative, products.files[relative]))
         direct[name] = ["files", files]
     other = {n: d for n, d in products.files.items() if n not in source_set}
+    if images is not None:
+        other.update(images)
     base = [scope(), products.compiler, sorted(external.items())]
     common = digest(packed([base, other]))
     assets = digest(packed([base, products.target, other, sorted(graph.targets)]))
@@ -88,6 +91,7 @@ class Units:
         self.hits = set()
         self.asset_hit = False
         self.lookup = 0.0
+        self.catalog = Catalog(self, fingerprints)
 
     def _find(self, key, kind):
         if not self.args.rebuild:
@@ -118,12 +122,13 @@ class Units:
 
     def restore_assets(self):
         start = time.monotonic()
-        found = self.candidate(self.asset_key, "assets")
+        found = self.catalog.base or self.candidate(self.asset_key, "assets")
         if not found:
             return False
         files, record = found
         build = self.build
         clone(files, build.inputs)
+        self.catalog.install()
         for name, node in {**build.graph.targets, **build.graph.project.entries}.items():
             build.tasks[name] = []
             if getattr(node, "language", None) == "binary":
@@ -167,17 +172,17 @@ class Units:
         # A restored module can have been selected by its interface alias.
         # Bind the linker to the exact producer chosen, in file-list order.
         path = self.build.app / spec["binary"]
-        if not spec["extension"] or self.build.tool.destination != "simulator":
+        if self.build.tool.destination != "simulator" or not (spec["extension"] or self.catalog.record):
             self.linked[name] = None
             return False
         inputs = [(n, self.restored.get(n, self.keys[n])) for n in spec["units"]]
-        key = digest(packed(["extension", self.asset_key, spec, inputs]))
+        key = digest(packed(["link", self.asset_key, spec, inputs]))
         if all(n in self.hits for n in spec["units"]):
             found = self.candidate(key, "links")
             if found:
                 folder, record = found
                 if record["name"] != name or set(record["files"]) != {"image"}:
-                    raise ValueError("Invalid extension image")
+                    raise ValueError("Invalid cached executable")
                 clone(folder / "image", path)
                 self.saved_links[name] = key
                 return True
@@ -330,9 +335,12 @@ class Units:
                     task.result()
                 drivers = {k: task.result() for k, task in jobs.items()}
                 imports = import_task.result() if import_task else {"used": False}
+            self.catalog.save()
         constants = {name: "reused siblings" if primary.restored else "prepared"
                      for name, primary in compiler.constants.items() if name in pending}
-        return {"incremental": drivers, "imports": imports, "constant_files": constants,
-                "asset_hit": self.asset_hit, "reused": len(self.hits), "unchanged_imports": sorted(self.unchanged_imports), "compiled_units": pending,
+        return {"updated_catalog": self.catalog.module, "incremental": drivers, "imports": imports,
+                "constant_files": constants,
+                "asset_hit": self.asset_hit, "reused": len(self.hits),
+                "unchanged_imports": sorted(self.unchanged_imports), "compiled_units": pending,
                 "relinked": sorted(self.linked), "reused_links": sorted(self.saved_links),
                 "unit_lookup": self.lookup, "unit_save": time.monotonic() - start}

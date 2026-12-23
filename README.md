@@ -43,6 +43,12 @@ ssh -T builder 'cd /work/App && rapid build -project App.xcodeproj -scheme App -
 
 Both machines plan the Debug simulator build independently. The sender reserves stdout for compiler outputs. The receiver checks the inputs, each object group and the generated sources before publishing the app. A broken pipe or mismatch fails the build. Use an authenticated connection to a trusted peer because the transferred files contain executable code. This mode requires automatic project discovery and at least one eligible package module.
 
+### Updating images
+
+Set `"resourceOnlyCatalog": "Library/Sources/Components/Artwork.xcassets"` to opt in for one local Swift package catalog in Debug simulator builds. Use it only for a processed catalog whose images have no other consumers during the build. Leave it off if a manifest, source directive or other build tool reads the image data directly.
+
+Rapid recompiles the complete package catalog and regenerates its Swift symbols when existing image bytes change. It compares generated code and the rest of the bundle before reusing compiled objects. The app and each extension receive the new archive. Resource names, catalog metadata and unrelated inputs stay in the ordinary dependency checks. `updated_catalog` names the module, and `reused_links` lists reused executables. Run a separate `--cold` build to check the result.
+
 ### Editing shared constants
 
 For simulator Debug builds, run `make constants` once and add `"constantFiles": {"Components": "Library/Sources/Components/Metrics.swift"}` to the example configuration. Remove `Components` from `incremental` to use this option. Each entry selects one file in a package module.

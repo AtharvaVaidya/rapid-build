@@ -132,6 +132,60 @@ class ProjectTests(unittest.TestCase):
         self.assertEqual(general["constant_files"], {})
         self.assert_matches_clean(general)
 
+    def test_catalog_edit_preserves_code_and_checks_the_full_archive(self):
+        config = self.project / "rapid.json"
+        settings = json.loads(config.read_bytes())
+        catalog = self.folder / "Artwork.xcassets"
+        settings["resourceOnlyCatalog"] = str(catalog.relative_to(self.project))
+        config.write_text(json.dumps(settings))
+        manifest = self.project / "Library/Package.swift"
+        manifest.write_text(manifest.read_text().replace(
+            "swiftSettings:", 'resources: [.process("Artwork.xcassets")], swiftSettings:'))
+        item = catalog / "Pin.imageset"
+        item.mkdir(parents=True)
+        info = dict(info=dict(version=1, author="test"))
+        (catalog / "Contents.json").write_text(json.dumps(info))
+        (item / "Contents.json").write_text(json.dumps(dict(info, images=[dict(filename="Pin.svg", idiom="universal")])))
+        art = item / "Pin.svg"
+        svg = '<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20"><rect width="8" height="16"/></svg>'
+        art.write_text(svg)
+        initial = self.build()
+        app = Path(initial["product"])
+        values = files(app)
+        self.assertIsNone(initial["updated_catalog"])
+        before = art.stat()
+        art.write_text(svg.replace('width="8"', 'width="9"'))
+        os.utime(art, ns=(before.st_atime_ns, before.st_mtime_ns))
+        refreshed = self.build()
+        self.assertEqual(refreshed["updated_catalog"], "Components")
+        self.assertEqual(refreshed["compiled_units"], [])
+        self.assertEqual(refreshed["relinked"], [])
+        self.assertEqual(refreshed["reused_links"], ["Counter"])
+        after = files(app)
+        self.assertEqual(set(after), set(values))
+        self.assertEqual([k for k in after if values[k] != after[k]], ["Library_Components.bundle/Assets.car"])
+        self.assert_matches_clean(refreshed)
+        self.title.write_text('func title() -> String { "Edited" }')
+        edited = self.build()
+        self.assertEqual(edited["updated_catalog"], "Components")
+        self.assertIn("Components", edited["compiled_units"])
+        self.assertEqual(edited["relinked"], ["Counter"])
+        self.assert_matches_clean(edited)
+        cache = self.data / "Rapid.noindex/entries/units/catalogs"
+        archive, = cache.glob("*/files/Assets.car")
+        good = archive.read_bytes()
+        archive.write_bytes(good[:-1])
+        expected = files(app)
+        self.title.write_text('func title() -> String { "Another edit" }')
+        self.assertIn("Damaged catalogs", self.build(expect_failure=True))
+        self.assertEqual(files(app), expected)
+        archive.write_bytes(good)
+        item.rename(item.with_name("Flag.imageset"))
+        renamed = self.build()
+        self.assertIsNone(renamed["updated_catalog"])
+        self.assertIn("Components", renamed["compiled_units"])
+        self.assert_matches_clean(renamed)
+
     def test_edits_keep_matching_the_clean_product(self):
         first = self.build()
         self.assertEqual(self.build()["cache"], "local")
