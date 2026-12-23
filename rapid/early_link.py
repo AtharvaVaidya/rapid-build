@@ -79,7 +79,7 @@ def attach(compiler, jobs, incremental):
 def prepare(units, plan, pending, prepared):
     """Validate each immutable cache tree once, including clients shared by two targets."""
     from native_units import _receipt
-    trees = {}
+    trees, checked = {}, {}
     try:
         for name, key in pending.items():
             if not isinstance(key, str) or not re.fullmatch("[0-9a-f]{64}", key):
@@ -92,8 +92,12 @@ def prepare(units, plan, pending, prepared):
             if record.get("module") != name or any(f.name not in record["files"] for f in files):
                 return
             trees[folder] = record["files"]
+            checked[key] = (folder, record)
             plan[name] = files
         if verify_trees(trees):
+            # Make only the complete, checked set visible to concurrent lookups.
+            # The scheduler still has to select the same key for each client.
+            units.checked_clients = checked
             prepared.update(plan)
     except (OSError, ValueError, KeyError, TypeError, RecursionError):
         return

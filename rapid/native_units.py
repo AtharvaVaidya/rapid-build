@@ -86,6 +86,7 @@ class Units:
         self.seeds = {}
         self.pool = pool
         self.unchanged_imports = set()
+        self.checked_clients = {}
         self.cutoff = (not self.args.rebuild and not build.tool.release
                        and build.tool.destination == "simulator" and (self.local / "lookup").is_dir())
         self.imports = None
@@ -234,7 +235,9 @@ class Units:
         candidate = read_json(index)
         if not isinstance(candidate, str) or not re.fullmatch("[0-9a-f]{64}", candidate):
             raise ValueError("Invalid import cache key")
-        source = self.candidate(candidate, "modules")
+        source = self.checked_clients.get(candidate)
+        if source is None:
+            source = self.candidate(candidate, "modules")
         if source:
             self.restore(name, compiler, source, candidate, key)
             self.hits.add(name)
@@ -316,11 +319,33 @@ class Units:
             directory.mkdir(exist_ok=True)
             atomic_json(directory / (alias + ".json"), self.keys[name])
 
+    def check_inputs(self):
+        """Recheck selected clients together while checking the checkout and packages."""
+        selected = {key: entry for key, entry in self.checked_clients.items()
+                    if self.restored.get(entry[1]["module"]) == key}
+        if not selected:
+            self.products.unchanged()
+            return
+
+        def check_clients():
+            trees = {}
+            for key, (folder, record) in selected.items():
+                if _receipt(folder.parent, key, "modules") != (folder, record):
+                    raise ValueError("Client receipt changed during compilation")
+                trees[folder] = record["files"]
+            if not verify_trees(trees):
+                raise ValueError("Client outputs changed during compilation")
+
+        with ThreadPoolExecutor(1) as pool:
+            check = pool.submit(check_clients)
+            self.products.unchanged()
+            check.result()
+
     def publish(self, compiler):
         start = time.monotonic()
         # Join every private copy before checking inputs or publishing the first seed.
         seeds = [task.result() for task in self.seeds.values()]
-        self.products.unchanged()
+        self.check_inputs()
         pending = sorted(compiler.objects.keys() - self.hits)
         if self.args.cold:
             # This transaction is discarded. Report the work without copying its outputs.

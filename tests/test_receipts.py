@@ -37,6 +37,76 @@ class ReceiptTests(unittest.TestCase):
         self.units.readers = [self.root]
         self.units.args = SimpleNamespace(rebuild=False)
 
+    def client(self):
+        from early_link import prepare
+
+        units = self.units
+        key = self.keys["One"]
+        units.local = self.root
+        units.direct = {"One": "source"}
+        units.exports = {"Lib": "interface"}
+        units.restored, units.checked_clients = {}, {}
+        units.hits, units.unchanged_imports = set(), set()
+        units.products = SimpleNamespace(unchanged=lambda: None)
+        api = self.root / "imports"
+        api.mkdir()
+        compiler = SimpleNamespace(closure={"One": ["Lib"]}, imports=api, headers=set(),
+                                   modules={"One"}, objects={"One": {"file": self.root / "0.o"}})
+        alias = units.import_key("One", compiler)
+        receipt = self.folders[0].parent / "receipt.json"
+        atomic_json(receipt, dict(key=key, module="One", kind="modules", imports=alias,
+                                  files=self.receipts[self.folders[0]]))
+        (self.root / "lookup").mkdir()
+        atomic_json(self.root / "lookup" / (alias + ".json"), key)
+        plan = {"One": tuple(compiler.objects["One"].values())}
+        ready = {}
+        prepare(units, plan, {"One": key}, ready)
+        self.assertEqual(ready["One"], (self.folders[0] / "0.o",))
+        return compiler, receipt
+
+    def test_checked_client_still_needs_the_selected_imports(self):
+        compiler, _ = self.client()
+        self.units.exports["Lib"] = "changed"
+        self.units.check_imports("One", compiler)
+        self.assertFalse(self.units.hits)
+        with patch("native_units.verify_trees", side_effect=AssertionError):
+            self.units.check_inputs()
+
+    def test_checked_client_uses_the_selected_producer(self):
+        compiler, _ = self.client()
+        with patch.object(self.units, "candidate", side_effect=AssertionError):
+            self.units.check_imports("One", compiler)
+        self.assertEqual(self.units.hits, {"One"})
+        self.assertEqual(self.units.restored, {"One": self.keys["One"]})
+        with patch("native_units.verify_trees", wraps=verify_trees) as check:
+            self.units.check_inputs()
+        check.assert_called_once_with({self.folders[0]: self.receipts[self.folders[0]]})
+
+    def test_selected_client_is_rechecked_before_publication(self):
+        compiler, receipt = self.client()
+        self.units.check_imports("One", compiler)
+        obj = self.folders[0] / "0.o"
+        previous = obj.read_bytes()
+        obj.write_bytes(b"?" + previous[1:])
+        with self.assertRaisesRegex(ValueError, "Client outputs"):
+            self.units.check_inputs()
+        obj.write_bytes(previous)
+        self.units.check_inputs()
+        receipt.write_text(receipt.read_text().replace("One", "Two"))
+        with self.assertRaisesRegex(ValueError, "Client receipt"):
+            self.units.check_inputs()
+
+    def test_prepared_client_with_a_different_producer_uses_normal_validation(self):
+        compiler, _ = self.client()
+        new_key = self.keys["Two"]
+        alias = self.units.import_key("One", compiler)
+        atomic_json(self.root / "lookup" / (alias + ".json"), new_key)
+        with patch.object(self.units, "candidate", wraps=self.units.candidate) as read, \
+                self.assertRaisesRegex(ValueError, "Import cache mismatch"):
+            self.units.check_imports("One", compiler)
+        read.assert_called_once_with(new_key, "modules")
+        self.assertFalse(self.units.hits)
+
     def test_mixed_hits_and_misses(self):
         self.assertTrue(verify_trees({}))
         with patch("native_units.verify_trees", wraps=verify_trees) as check:

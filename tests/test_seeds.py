@@ -56,7 +56,11 @@ class SeedTests(unittest.TestCase):
             pending.set_result(self.prepare(work, b"two"))
             inputs = Mock()
             inputs.unchanged.side_effect = ValueError("inputs changed")
-            Units.publish(SimpleNamespace(seeds={"Lib": pending}, products=inputs), None)
+            units = Units.__new__(Units)
+            units.seeds = {"Lib": pending}
+            units.products = inputs
+            units.checked_clients = {}
+            units.publish(None)
         self.assertEqual(tree(self.target), self.previous)
         self.assertFalse((self.root / "txn-active").exists())
 
