@@ -81,9 +81,9 @@ def executable_stamp(bundle, compiler, expected):
 
 def assemble(tool, graph, args, products):
     build = Assembly(tool, graph, args)
-    build.units = Units(build, products)
-    compiler = Compiler(build)
     with ThreadPoolExecutor(6) as pool:
+        build.units = Units(build, products, pool)
+        compiler = Compiler(build)
         imports = pool.submit(build.units.prepare_imports, compiler)
         modules = pool.submit(build.units.prepare_modules)
         if not build.units.restore_assets():

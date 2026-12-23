@@ -1,9 +1,9 @@
 """Incremental object emission within a module, using the toolchain's dependency records."""
 from __future__ import annotations
 
+from dataclasses import dataclass
 import os
 from pathlib import Path
-import tempfile
 import time
 
 from inputs import atomic_bytes, atomic_json, clone, digest, packed, read_json
@@ -164,37 +164,45 @@ def compile_objects(compiler, name, count):
         else:
             compiler.tool.run(name + ".incremental", cmd, folder / "driver.log", cwd=cwd)
         written = compiled_count(folder / "driver.log")
-    units.driver_jobs[name] = (seed, key, folder, versions, written, time.monotonic() - start, early)
+    units.driver_jobs[name] = dict(inputs=len(versions), compiled=written, seconds=time.monotonic() - start, early=early)
+    if not units.args.cold:
+        units.seeds[name] = units.pool.submit(stage_seed, folder, seed, versions)
 
 
 def seal(record):
     return digest(packed([record["key"], record["versions"], record["files"]]))
 
 
-def statistics(job):
-    _, _, _, versions, written, duration, early = job
-    return {"inputs": len(versions), "compiled": written, "seconds": duration, "early": early}
+@dataclass(frozen=True)
+class Seed:
+    staged: Path
+    destination: Path
 
-
-def save(job):
-    seed, key, folder, versions, _, _, _ = job
-    seed.parent.mkdir(exist_ok=True)
-    with tempfile.TemporaryDirectory(dir=seed.parent, prefix="stage-") as scratch:
-        stage = Path(scratch) / "entry"
-        stage.mkdir()
-        files = stage / "files"
-        files.mkdir()
-        for path in folder.iterdir():
-            if path.name == "groups.json" or path.suffix in (
-                    ".swiftdeps", ".priors", ".o", ".swiftmodule~", ".swiftdeps~"):
-                if not path.is_file() or path.is_symlink():
-                    raise ValueError("Invalid compiler output")
-                clone(path, files / path.name)
-        record = {"files": tree(files), "key": key, "versions": versions}
-        record["seal"] = seal(record)
-        atomic_json(stage / "metadata.json", record)
-        if seed.exists():
-            exchange(stage, seed)
+    def publish(self):
+        # Both paths are on the build volume. After a swap the old seed belongs
+        # to the disposable transaction and will be removed with its other files.
+        self.destination.parent.mkdir(exist_ok=True)
+        if self.destination.is_symlink() or self.destination.parent.is_symlink():
+            raise ValueError("Unexpected symlink in compiler state")
+        if self.destination.exists():
+            exchange(self.staged, self.destination)
         else:
-            stage.rename(seed)
-    return statistics(job)
+            self.staged.rename(self.destination)
+
+
+def stage_seed(folder, destination, versions):
+    """Copy only finished driver outputs. Linking and client checks can continue."""
+    stage = folder / "seed"
+    stage.mkdir()
+    files = stage / "files"
+    files.mkdir()
+    for path in folder.iterdir():
+        if path.name == "groups.json" or path.suffix in (
+                ".swiftdeps", ".priors", ".o", ".swiftmodule~", ".swiftdeps~"):
+            if not path.is_file() or path.is_symlink():
+                raise ValueError("Invalid compiler output")
+            clone(path, files / path.name)
+    record = {"files": tree(files), "key": destination.name, "versions": versions}
+    record["seal"] = seal(record)
+    atomic_json(stage / "metadata.json", record)
+    return Seed(stage, destination)

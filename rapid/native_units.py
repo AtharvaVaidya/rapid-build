@@ -10,7 +10,6 @@ import time
 
 from catalog import Catalog
 from inputs import ROOT, atomic_json, clone, digest, packed, read_json, scope
-from incremental import save as save_driver_job, statistics
 from sdk_cache import ImportStore
 from store import tree, stream_hash, verify_trees
 
@@ -70,7 +69,7 @@ def validate(directory, key, kind):
 
 
 class Units:
-    def __init__(self, build, products):
+    def __init__(self, build, products, pool):
         self.build = build
         self.products = products
         self.args = build.args
@@ -84,6 +83,8 @@ class Units:
         self.linked = {}
         self.saved_links = {}
         self.driver_jobs = {}
+        self.seeds = {}
+        self.pool = pool
         self.unchanged_imports = set()
         self.cutoff = (not self.args.rebuild and not build.tool.release
                        and build.tool.destination == "simulator" and (self.local / "lookup").is_dir())
@@ -317,28 +318,28 @@ class Units:
 
     def publish(self, compiler):
         start = time.monotonic()
-        # All actions are finished. Recheck source inputs before publishing any artifact.
+        # Join every private copy before checking inputs or publishing the first seed.
+        seeds = [task.result() for task in self.seeds.values()]
         self.products.unchanged()
         pending = sorted(compiler.objects.keys() - self.hits)
         if self.args.cold:
             # This transaction is discarded. Report the work without copying its outputs.
-            drivers = {k: statistics(job) for k, job in self.driver_jobs.items()}
             imports = self.imports.finish() if self.imports else {"used": False}
         else:
             with ThreadPoolExecutor(8) as pool:
-                jobs = {k: pool.submit(save_driver_job, job) for k, job in self.driver_jobs.items()}
                 import_task = pool.submit(self.imports.finish) if self.imports else None
                 tasks = [] if self.asset_hit else [pool.submit(self.save_assets)]
                 tasks.extend(pool.submit(self.save_module, name, compiler) for name in pending)
                 tasks.extend(pool.submit(self.save_link, name, *link) for name, link in self.linked.items() if link)
                 for task in tasks:
                     task.result()
-                drivers = {k: task.result() for k, task in jobs.items()}
                 imports = import_task.result() if import_task else {"used": False}
             self.catalog.save()
+            for seed in seeds:
+                seed.publish()
         constants = {name: "reused siblings" if primary.restored else "prepared"
                      for name, primary in compiler.constants.items() if name in pending}
-        return {"updated_catalog": self.catalog.module, "incremental": drivers, "imports": imports,
+        return {"updated_catalog": self.catalog.module, "incremental": self.driver_jobs, "imports": imports,
                 "constant_files": constants,
                 "asset_hit": self.asset_hit, "reused": len(self.hits),
                 "unchanged_imports": sorted(self.unchanged_imports), "compiled_units": pending,
