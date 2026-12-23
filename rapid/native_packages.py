@@ -142,7 +142,7 @@ class Manifests:
         atomic_json(out / (key + ".json"), {"key": key, "digest": digest(packed([key, doc])), "manifest": doc})
         return identity, restore(doc, path), True
 
-    def read(self, project):
+    def read(self, project, include_local=None):
         lock = project.dir / "project.xcworkspace/xcshareddata/swiftpm/Package.resolved"
         self.pins = {v["identity"]: v["state"] for v in read_json(lock)["pins"]} if lock.exists() else {}
         checkouts = {c.name.lower(): c for c in (self.packages / "checkouts").iterdir()}
@@ -167,6 +167,8 @@ class Manifests:
                     if self.dirs[identity] != path:
                         raise ValueError(f"Ambiguous local package: {identity}")
                     return
+                if revision is None and include_local:
+                    include_local(path)
                 self.dirs[identity] = path
                 pending.add(pool.submit(self.evaluate, (identity, (path, revision))))
 

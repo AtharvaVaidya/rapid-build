@@ -87,8 +87,7 @@ def compile_product(args, state, defer=None):
     if products:
         args.products = products
         tool.mirror = products.compiler['mirror']
-        hit = products.lookup()
-        if hit:
+        if not selected and (hit := products.lookup()):
             atomic_json(state / "events.json", [])
             return hit
     project = selected or Project(args.target, tool.version, destination=args.destination,
@@ -101,7 +100,14 @@ def compile_product(args, state, defer=None):
     try:
         with (nullcontext() if args.plan else transaction(state, defer)) as work:
             with prefetch(tool, project, work, args.jobs):
-                packages.read(project)
+                # A configured build declares its whole input set up front. In
+                # discovery mode a local manifest can add roots outside the project.
+                packages.read(project, products.include_local if selected and products else None)
+                if selected and products:
+                    tool.info["project"] = products.compiler["project"]
+                    if hit := products.lookup():
+                        atomic_json(state / "events.json", [])
+                        return hit
                 graph = Graph(project, packages)
             data = dict(entries={key: len(edges) for key, edges in graph.entry.items()},
                         packages=len(packages.docs), evaluated=packages.loaded, modules=len(graph.targets),

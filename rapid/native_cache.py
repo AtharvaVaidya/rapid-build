@@ -7,8 +7,10 @@ import re
 import subprocess
 import tempfile
 
-from inputs import HERE, ROOT, atomic_json, clone, digest, identity, inventory, packed, read_json, toolchain
+from inputs import (HERE, ROOT, atomic_json, clone, digest, identity, inventory,
+                    inventory_roots, packed, read_json, toolchain)
 from project import CONFIG, TARGETS
+from recent import IGNORED
 from store import Store, contents, rebase
 
 
@@ -86,13 +88,31 @@ class Products:
         self.state = state
         self.packages = packages
         self.config = config
+        self.key = None
         with ThreadPoolExecutor(1) as pool:
             stamp = pool.submit(mirror_stamp, packages, state)
             self.files = inventory(target)
             checksum, self.generation = stamp.result()
             self.compiler = dict(compiler, native=implementation(), mirror=checksum,
                                  packages=str(packages) if packages else None)
-        self.key = identity(self.files, target, self.compiler)
+
+    def include_local(self, path):
+        """Bind an inferred local dependency before evaluating its manifest."""
+        if self.config or self.key is not None:
+            raise ValueError("Cannot extend a fixed input set")
+        relative = path.relative_to(ROOT)
+        if not relative.parts or IGNORED.intersection(relative.parts) or path.resolve() != path:
+            raise ValueError(f"Unsupported local package root: {path}")
+        roots = [Path(p) for p in CONFIG["inputs"]]
+        if any(relative.is_relative_to(p) for p in roots):
+            return
+        # An enclosing package can subsume a previously discovered child.
+        # Keep the original hashes so the publication check catches concurrent edits.
+        discovered = inventory_roots([relative], ROOT)
+        self.files = {**discovered, **self.files}
+        roots = [p for p in roots if relative not in p.parents]
+        CONFIG["inputs"] = sorted(str(p) for p in [*roots, relative])
+        self.compiler["project"] = digest(packed(CONFIG))
 
     def unchanged(self):
         current = toolchain(self.compiler.get("destination", "simulator"), self.compiler.get("configuration", "Debug"))
@@ -106,6 +126,7 @@ class Products:
                 raise ValueError("Build inputs changed before publication")
 
     def lookup(self):
+        self.key = identity(self.files, self.target, self.compiler)
         dest = self.store.products / self.key
         source = (self.shared / self.target / "products" / self.key) if self.shared else None
         if dest.exists() or dest.is_symlink():

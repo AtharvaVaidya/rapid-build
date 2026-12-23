@@ -122,7 +122,10 @@ def walk(path: Path):
 
 
 def inventory(target: str, root: Path = ROOT) -> dict[str, str]:
-    roots = [*CONFIG["inputs"], *TARGETS[target]["inputs"]]
+    return inventory_roots([*CONFIG["inputs"], *TARGETS[target]["inputs"]], root)
+
+
+def inventory_roots(roots, root: Path = ROOT) -> dict[str, str]:
     files = {}
     prefix = len(str(root)) + 1
     for folder in roots:

@@ -253,6 +253,39 @@ class ProjectTests(unittest.TestCase):
         (ignored / "Scratch.swift").write_bytes(b"")
         self.assertTrue(matches())
 
+    def test_transitive_local_package_is_a_checked_input(self):
+        package = self.project / "Shared/Names"
+        source = package / "Sources/Names/Title.swift"
+        source.parent.mkdir(parents=True)
+        source.write_text('public func label() -> String { "Total" }\n')
+        (package / "Package.swift").write_text("""// swift-tools-version: 6.2
+import PackageDescription
+let package = Package(name: "Names", platforms: [.iOS(.v26)],
+    products: [.library(name: "Names", targets: ["Names"])],
+    targets: [.target(name: "Names")])
+""")
+        parent = self.project / "Library/Package.swift"
+        parent.write_text(parent.read_text().replace(
+            "    targets: [", '    dependencies: [.package(path: "../Shared/Names")],\n    targets: ['
+        ).replace('dependencies: ["Model"]', 'dependencies: ["Model", "Names"]'))
+        self.title.write_text("import Names\nfunc title() -> String { label() }\n")
+        self.assertIn("Unlisted compiler input", self.build(expect_failure=True))
+        first = self.build(configured=False)
+        before = files(Path(first["product"]))
+        (package.parent / "Unrelated.swift").write_text("unrelated")
+        self.assertEqual(self.build(configured=False)["build_service"], "unused")
+
+        stamp = source.stat()
+        source.write_text(source.read_text().replace("Total", "Count"))
+        os.utime(source, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+        edit = self.build(configured=False)
+        self.assertNotEqual(first["key"], edit["key"])
+        self.assertIn("Names", edit["compiled_units"])
+        after = files(Path(edit["product"]))
+        self.assertNotEqual(before["Counter"], after["Counter"])
+        self.assertEqual(after, files(Path(self.build(configured=False, cold=True)["product"])))
+        self.assertEqual(self.build(configured=False)["build_service"], "unused")
+
     def test_automatic_project_discovery(self):
         first = self.build(configured=False)
         self.assertEqual(first["source_count"], 5)

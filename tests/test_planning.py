@@ -10,6 +10,7 @@ import unittest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "rapid"))
 
 from batches import partition
+from native_cache import Products
 from native_units import Units
 from native_packages import Manifests
 from schedule import Job, schedule
@@ -92,6 +93,33 @@ class PlanningTests(unittest.TestCase):
             compiler.closure["Client"].reverse()
             cache.direct["Client"] = "changed"
             self.assertNotEqual(key(), original)
+
+    def test_package_discovery_keeps_one_root_and_first_seen_bytes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            base = root / "Shared"
+            child = base / "Sub"
+            child.mkdir(parents=True)
+            source = child / "Source.swift"
+            source.write_text("before")
+            (base / "Package.swift").write_text("parent")
+            config = {"inputs": []}
+            products = object_with(files={}, compiler={}, key=None, config=None)
+            with patch("native_cache.ROOT", root), patch("native_cache.CONFIG", config):
+                for path in (root, base / ".build/Other", root.parent):
+                    with self.assertRaises(ValueError):
+                        Products.include_local(products, path)
+                Products.include_local(products, child)
+                before = products.files.copy()
+                source.write_text("after")
+                Products.include_local(products, base)
+                Products.include_local(products, child)
+                self.assertEqual(config["inputs"], ["Shared"])
+                self.assertIn("Shared/Package.swift", products.files)
+                self.assertEqual(products.files["Shared/Sub/Source.swift"], before["Shared/Sub/Source.swift"])
+                products.key = "fixed"
+                with self.assertRaisesRegex(ValueError, "fixed input set"):
+                    Products.include_local(products, root / "Another")
 
     def test_conflicting_local_and_locked_packages_stop_before_evaluation(self):
         with tempfile.TemporaryDirectory() as tmp:
