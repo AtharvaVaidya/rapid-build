@@ -85,21 +85,13 @@ def options(argv):
 
 def main(start):
     args = options(sys.argv[1:])
-    # Resolve relative flags before changing directories, including on sandbox re-entry.
-    if os.environ.get("RAPID_CONFINED") == "1":
-        from recent import request, selection
-        args.request = request()
-        args.selected = selection()
-        os.chdir(args.project.parent)
-    from isolate import profile
-    if os.environ.get("RAPID_CONFINED") != "1":
-        args.data.mkdir(parents=True, exist_ok=True, mode=0o700)
-        meta = args.data.stat()
-        if meta.st_uid != os.getuid() or meta.st_mode & 0o022:
-            raise ValueError("Output directory must be writable only by its owner")
-        os.environ.update(RAPID_CONFINED="1", RAPID_STARTED=str(start))
-        os.execv("/usr/bin/sandbox-exec", ["sandbox-exec", "-p", profile(args.data),
-                                           sys.executable, "-ISB", str(Path(__file__).with_name("boot.py").resolve()), *sys.argv[1:]])
+    # Resolve relative flags in the caller's directory before selecting project inputs.
+    from isolate import enter
+    enter(args.data, start)
+    from recent import request, selection
+    args.request = request()
+    args.selected = selection()
+    os.chdir(args.project.parent)
     if args.pair and (sys.stdout if args.pair == "send" else sys.stdin).isatty():
         raise ValueError("Use a pipe to connect two trusted builds")
     from native import build, check_profile
