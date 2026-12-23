@@ -162,6 +162,32 @@ class ProjectTests(unittest.TestCase):
         self.assertEqual(renamed["cache"], "miss")
         self.assert_matches_clean(renamed)
 
+    def test_virtual_sources_keep_incremental_file_literals_stable(self):
+        config = self.project / "rapid.json"
+        settings = json.loads(config.read_bytes())
+        settings.update(canonicalSources=True, sourceEnvironment="COUNTER_ROOT")
+        settings["batches"]["Components"] = 3
+
+        def executable(report):
+            binary = (Path(report["product"]) / "Counter").read_bytes()
+            self.assertIn(b"/^src/Sources/Components/Title.swift", binary)
+            self.assertNotIn(os.fsencode(self.project), binary)
+            return binary
+
+        for early in (False, True):
+            with self.subTest(early=early):
+                settings["earlyPrimary"] = early
+                config.write_text(json.dumps(settings))
+                self.title.write_text('func title() -> String { #filePath + "1" }\n')
+                before = executable(self.build())
+                self.title.write_text('func title() -> String { #filePath + "2" }\n')
+                edited = self.build()
+                self.assertNotEqual(before, executable(edited))
+                job = edited["incremental"]["Components"]
+                self.assertEqual(job["compiled"], 1)
+                self.assertEqual(job["early"], early)
+                self.assert_matches_clean(edited)
+
     def test_early_primary_keeps_dependency_scheduling_and_recovers(self):
         config = self.project / "rapid.json"
         settings = json.loads(config.read_bytes())

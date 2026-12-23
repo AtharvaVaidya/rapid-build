@@ -64,25 +64,90 @@ static int accept(char **argv, const char *out, const char *deps) {
     return 1;
 }
 
+// Keep real paths in the driver's dependency graph. Only the frontend sees
+// the overlay names, so file literals and serialized modules agree.
+static int remap(int argc, char **argv, int flag, const char *path) {
+    if (flag + 2 >= argc || strcmp(argv[flag + 1], "-vfsoverlay") || !regular(argv[flag + 2]))
+        return 0;
+    int fd = open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK | O_NOFOLLOW);
+    if (fd < 0) return 0;
+    struct stat info;
+    if (fstat(fd, &info) || !S_ISREG(info.st_mode) || info.st_nlink != 1 ||
+        info.st_size <= 0 || info.st_size > 2 * ARG_MAX) {
+        close(fd);
+        return 0;
+    }
+    FILE *file = fdopen(fd, "rb");
+    if (!file) {
+        close(fd);
+        return 0;
+    }
+    int i = 3, primary = 0, count = 0;
+    char *source = NULL;
+    size_t size = 0;
+    while (i < flag) {
+        if (!strcmp(argv[i], "-primary-file")) {
+            if (++primary != 1 || ++i == flag || argv[i][0] == '-') {
+                count = 0;
+                break;
+            }
+        }
+        if (argv[i][0] == '-') break;
+        ssize_t n = getdelim(&source, &size, 0, file);
+        if (n <= 1 || source[n - 1] || strcmp(source, argv[i])) break;
+        char *alias = NULL;
+        size_t capacity = 0;
+        n = getdelim(&alias, &capacity, 0, file);
+        if (n <= 3 || alias[n - 1] || strncmp(alias, "/^", 2)) break;
+        argv[i++] = alias;
+        ++count;
+    }
+    // Reject response files, reordered sources and partial records. Do not
+    // pass a physical filename through if the driver's job format changes.
+    int ok = count && primary == 1 && i < flag && !strcmp(argv[i], "-emit-reference-dependencies-path")
+             && fgetc(file) == EOF && !ferror(file);
+    free(source);
+    fclose(file);
+    if (!ok) return 0;
+    memmove(argv + flag, argv + flag + 1, (size_t)(argc - flag) * sizeof(*argv));
+    return 1;
+}
+
 int main(int argc, char **argv) {
     const char *tool = getenv("SWIFT_DRIVER_SWIFT_FRONTEND_EXEC");
     if (!tool || tool[0] != '/' || argc < 2) return 2;
     argv[0] = (char *)tool;
+    char **launch = argv;
     if (argc > 3 && !strcmp(argv[1], "-frontend") && !strcmp(argv[2], "-c")) {
         const char *out = NULL, *deps = NULL;
-        int primaries = 0, isolated = 0;
+        static const char prefix[] = "-rapid-source-map=";
+        int primaries = 0, isolated = 0, map = 0;
         for (int i = 3; i < argc; i++) {
             if (!strcmp(argv[i], "-o") && i + 1 < argc) out = argv[++i];
             else if (!strcmp(argv[i], "-emit-reference-dependencies-path") && i + 1 < argc) deps = argv[++i];
             else if (!strcmp(argv[i], "-primary-file")) primaries++;
             else if (!strcmp(argv[i], "-disable-incremental-llvm-codegen")) isolated++;
+            else if (!strncmp(argv[i], prefix, sizeof(prefix) - 1)) {
+                if (map) return 2;
+                map = i;
+            }
+        }
+        if (map) {
+            launch = calloc((size_t)argc + 1, sizeof(*launch));
+            if (!launch) return 2;
+            memcpy(launch, argv, (size_t)argc * sizeof(*argv));
+            if (!out || !deps || primaries != 1 ||
+                !remap(argc, launch, map, argv[map] + sizeof(prefix) - 1)) {
+                fprintf(stderr, "Cannot verify source order for incremental compilation\n");
+                return 2;
+            }
         }
         if (out && deps && primaries == 1 && isolated == 1) {
             int result = accept(argv, out, deps);
             if (result != 0) return result < 0;
         }
     }
-    execv(tool, argv);
+    execv(tool, launch);
     perror("Cannot start compiler");
     return 1;
 }

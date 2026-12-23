@@ -75,6 +75,34 @@ class PrimaryTests(unittest.TestCase):
         os.link(self.deps, self.candidate)
         self.assert_fallback()
 
+    def test_virtual_sources_require_an_exact_ordered_map(self):
+        mapping = self.work / "paths.map"
+        table = b"A.swift\0/^src/A.swift\0B.swift\0/^src/B.swift\0"
+        mapping.write_bytes(table)
+        (self.work / "files.json").write_bytes(b"{}")
+        args = [*self.args, "-rapid-source-map=paths.map", "-vfsoverlay", "files.json"]
+
+        def run(command):
+            return subprocess.run([helper(), *command], cwd=self.work, capture_output=True,
+                                  env={"SWIFT_DRIVER_SWIFT_FRONTEND_EXEC": "/bin/echo"}, timeout=10)
+
+        result = run(args)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.split(), [
+            b"-frontend", b"-c", b"/^src/A.swift", b"-primary-file", b"/^src/B.swift",
+            *[os.fsencode(s) for s in self.args[5:]], b"-vfsoverlay", b"files.json",
+        ])
+        for command in (args[:-1], args + args[-3:], args[:2] + ["@inputs"] + args[5:],
+                        [*args[:2], "B.swift", "-primary-file", "A.swift", *args[5:]]):
+            self.assertEqual(run(command).returncode, 2)
+        for invalid in (b"", table[:-1], table + b"extra", table.replace(b"/^src", b"local"),
+                        table.replace(b"B.swift", b"C.swift")):
+            mapping.write_bytes(invalid)
+            self.assertEqual(run(args).returncode, 2)
+        mapping.rename(self.work / "other")
+        mapping.symlink_to("other")
+        self.assertEqual(run(args).returncode, 2)
+
     def test_no_record_on_error_or_diagnostics(self):
         for code, out, err in [(1, b"", b""), (0, b"unexpected", b""), (0, b"", b"warning")]:
             with patch("early_primary.subprocess.run", return_value=subprocess.CompletedProcess([], code, out, err)):

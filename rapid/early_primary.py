@@ -13,7 +13,7 @@ from inputs import plugin_paths
 def helper():
     path = Path(__file__).resolve().parents[1] / ".build/primary"
     if path.is_symlink() or not path.is_file() or not os.access(path, os.X_OK):
-        raise ValueError("Run make before enabling earlyPrimary")
+        raise ValueError("Run make before using the incremental frontend helper")
     return path
 
 
@@ -69,7 +69,7 @@ def forecast(tool, flags, mapping, source):
             "-plugin-path", str(paths[2]), "-plugin-path", str(paths[4]), "-parse-as-library", "-o", outputs["object"]]
 
 
-def produce(hold, command, cwd):
+def produce(hold, command, cwd, *, remap=False):
     with hold:
         try:
             launch = command.copy()
@@ -77,6 +77,8 @@ def produce(hold, command, cwd):
                 if launch.count(flag) != 1:
                     return
                 launch[launch.index(flag) + 1] += ".provisional"
+            if remap:
+                launch[0] = helper()
             result = subprocess.run(launch, cwd=cwd, stdin=subprocess.DEVNULL, capture_output=True)
             if not result.returncode and not result.stdout and not result.stderr:
                 hold.write(b"".join(os.fsencode(arg) + b"\0" for arg in command) + b"\1")
@@ -85,12 +87,26 @@ def produce(hold, command, cwd):
             return
 
 
-def dispatch(tool, cmd, flags, folder, cwd, mapping, changed, name):
+def dispatch(tool, cmd, flags, folder, cwd, mapping, changed, name, *, virtual, predict):
     """Overlap a tentative job with dependency analysis. The driver still schedules every job."""
     candidate = forecast(tool, flags, mapping, changed) if changed else None
-    # Otherwise the compiler can embed the provisional output filename in
-    # its per-object code generation fingerprint. Apply to the clean run too.
-    command = [*cmd, "-Xfrontend", "-disable-incremental-llvm-codegen"]
+    command = list(cmd)
+    if virtual:
+        # A private option makes a stale or bypassed helper a compiler error.
+        # Keep sources and per-primary outputs explicit for order validation.
+        extra = ["-rapid-source-map=" + str(virtual / "paths.map"), "-vfsoverlay", str(virtual / "files.json")]
+        command.extend(["-driver-filelist-threshold", "50000"])
+        for value in extra:
+            command.extend(["-Xfrontend", value])
+        if candidate:
+            index = candidate.index("-disable-incremental-llvm-codegen")
+            candidate[index:index] = extra
+    if predict:
+        # Exclude provisional output filenames from the code generation
+        # fingerprint, including on clean builds.
+        command.extend(["-Xfrontend", "-disable-incremental-llvm-codegen"])
+    if virtual or candidate:
+        command.extend(["-driver-use-frontend-path", str(helper())])
     if not candidate:
         tool.run(name + ".incremental", command, folder / "driver.log", cwd=cwd)
         return False
@@ -98,8 +114,7 @@ def dispatch(tool, cmd, flags, folder, cwd, mapping, changed, name):
     claim = Path(str(output) + ".claim")
     with claim.open("xb") as hold, ThreadPoolExecutor(1) as pool:
         fcntl.flock(hold, fcntl.LOCK_EX)
-        job = pool.submit(produce, hold, candidate, cwd)
-        tool.run(name + ".incremental", [*command, "-driver-use-frontend-path", str(helper())],
-                 folder / "driver.log", cwd=cwd)
+        job = pool.submit(produce, hold, candidate, cwd, remap=bool(virtual))
+        tool.run(name + ".incremental", command, folder / "driver.log", cwd=cwd)
         job.result()
     return Path(str(output) + ".used").is_file()

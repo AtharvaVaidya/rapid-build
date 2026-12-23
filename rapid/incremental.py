@@ -1,11 +1,12 @@
 """Incremental object emission within a module, using the toolchain's dependency records."""
 from __future__ import annotations
 
+import os
 from pathlib import Path
 import tempfile
 import time
 
-from inputs import atomic_json, clone, digest, packed, read_json
+from inputs import atomic_bytes, atomic_json, clone, digest, packed, read_json
 from project import CONFIG
 from publish import exchange
 from store import stream_hash, tree
@@ -51,7 +52,7 @@ def options(compiler, name):
 
 def inputs(compiler, name):
     cwd = compiler.build.root
-    mapping, prefixes, versions = {}, {}, {}
+    mapping, aliases, versions = {}, {}, {}
     for path, output in compiler.objects[name].items():
         p = Path(path)
         label = str(p.relative_to(cwd)) if cwd in p.parents else path
@@ -60,11 +61,11 @@ def inputs(compiler, name):
                           "swift-dependencies": str(relative.with_suffix(".swiftdeps"))}
         versions[label] = stream_hash(p)
         if path in compiler.names[name]:
-            parent = str(Path(label).parent)
-            alias = str(Path(compiler.names[name][path]).parent)
-            if prefixes.setdefault(parent, alias) != alias:
-                raise ValueError("Conflicting source mappings")
-    return mapping, prefixes, versions
+            aliases[label] = compiler.names[name][path]
+    if CONFIG.get("canonicalSources") and (aliases.keys() != mapping.keys() or
+                                           len(set(aliases.values())) != len(mapping)):
+        raise ValueError("Incomplete or ambiguous virtual source paths")
+    return mapping, aliases, versions
 
 
 def read(seed, key, folder, versions, mapping):
@@ -112,9 +113,9 @@ def compile_objects(compiler, name, count):
     cwd = compiler.build.root
     folder = compiler.root / name
     relative = folder.relative_to(cwd)
-    mapping, prefixes, versions = inputs(compiler, name)
+    mapping, aliases, versions = inputs(compiler, name)
     upstream = [(n, units.exports[n]) for n in compiler.closure[name]]
-    key = digest(packed(["driver-v2", str(cwd), name, units.common, units.asset_key, upstream, mapping, prefixes]))
+    key = digest(packed(["driver-v3", str(cwd), name, units.common, units.asset_key, upstream, mapping, aliases]))
     seed = compiler.tool.state / "incremental" / key
     start = time.monotonic()
     changed = None
@@ -123,14 +124,18 @@ def compile_objects(compiler, name, count):
     master = {"swift-dependencies": str(relative / "build.swiftdeps")}
     atomic_json(folder / "map.json", {"": master, **mapping})
     flags = options(compiler, name)
-    for path, alias in prefixes.items():
-        flags += ["-file-prefix-map", path + "=" + alias]
     cmd = [compiler.tool.bin / "swiftc", *driver_options(count), "-output-file-map", relative / "map.json",
            *flags, *mapping]
     early = False
-    if CONFIG.get("earlyPrimary"):
+    predict = CONFIG.get("earlyPrimary", False)
+    if aliases or predict:
         from early_primary import dispatch
-        early = dispatch(compiler.tool, cmd, flags, folder, cwd, mapping, changed if count >= 3 else None, name)
+        if aliases:
+            data = b"".join(os.fsencode(s) + b"\0" for pair in aliases.items() for s in pair)
+            atomic_bytes(folder / "paths.map", data)
+        candidate = changed if count >= 3 and predict else None
+        early = dispatch(compiler.tool, cmd, flags, folder, cwd, mapping, candidate, name,
+                         virtual=relative if aliases else None, predict=predict)
     else:
         compiler.tool.run(name + ".incremental", cmd, folder / "driver.log", cwd=cwd)
     written = compiled_count(folder / "driver.log")
