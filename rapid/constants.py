@@ -61,7 +61,9 @@ def candidates(compiler, incremental):
             raise ValueError("Use a relative Swift file in constantFiles")
         path = ROOT / relative
         sources = compiler.objects.get(name, {})
-        if (name not in compiler.modules or name in incremental or name in compiler.primary_modules
+        if name in incremental and name not in CONFIG.get("incrementalBatches", {}):
+            continue
+        if (name not in compiler.modules or name in compiler.primary_modules
                 or name in compiler.headers or name in compiler.build.units.hits or len(sources) < 2
                 or str(path) not in sources or path.resolve() != path or path.stat().st_size > 262144):
             continue
@@ -108,6 +110,13 @@ class Primary:
         self.index = units.local / "constants" / (self.signature + ".json")
         if self.index.is_symlink() or self.index.parent.is_symlink():
             raise ValueError("Invalid constant index path")
+        if name in CONFIG.get("incrementalBatches", {}):
+            # The driver owns a complete set of objects for its overlay. Put the
+            # real initializer in a separate directory so only it reaches the link.
+            output = compiler.objects[name][self.source]
+            literal = directory / "literal"
+            literal.mkdir()
+            compiler.objects[name][self.source] = literal / output.name
         if not self.index.exists():
             return
         key = read_json(self.index)

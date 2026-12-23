@@ -132,6 +132,54 @@ class ProjectTests(unittest.TestCase):
         self.assertEqual(general["constant_files"], {})
         self.assert_matches_clean(general)
 
+    def test_constant_file_and_incremental_batches_use_distinct_objects(self):
+        config = self.project / "rapid.json"
+        metrics = self.folder / "Metrics.swift"
+        settings = json.loads(config.read_bytes())
+        settings["incrementalBatches"] = {"Components": 2}
+        plain = metrics.read_text()
+        original = self.title.read_text()
+        for virtual in (False, True):
+            with self.subTest(virtual=virtual):
+                self.data = self.work / f"derived-{virtual}"
+                metrics.write_text(plain)
+                self.title.write_text(original)
+                settings["canonicalSources"] = virtual
+                if virtual:
+                    settings["sourceEnvironment"] = "COUNTER_ROOT"
+                normal = json.dumps(settings)
+                projected = json.dumps(dict(settings, constantFiles={
+                    "Components": str(metrics.relative_to(self.project))
+                }))
+                config.write_text(projected)
+                first = self.build()
+                self.assertEqual(first["incremental"]["Components"]["compiled"], 3)
+                self.assertEqual(first["constant_files"]["Components"], "prepared")
+                self.title.write_text(original.replace("Total", "Count"))
+                edited = self.build()
+                self.assertLess(edited["incremental"]["Components"]["compiled"], 3)
+                previous = files(Path(edited["product"]))
+                config.write_text(normal)
+                self.assert_matches_clean(edited)
+
+                config.write_text(projected)
+                stamp = metrics.stat()
+                metrics.write_text(plain.replace("12", "18"))
+                os.utime(metrics, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+                literal = self.build()
+                self.assertEqual(literal["constant_files"]["Components"], "reused siblings")
+                self.assertNotIn("Components", literal["incremental"])
+                self.assertNotEqual(previous["Counter"], files(Path(literal["product"]))["Counter"])
+                config.write_text(normal)
+                self.assert_matches_clean(literal)
+
+                config.write_text(projected)
+                self.title.write_text(original.replace("Total", "Items"))
+                after = self.build()
+                self.assertEqual(after["incremental"]["Components"]["compiled"], 3)
+                config.write_text(normal)
+                self.assert_matches_clean(after)
+
     def test_catalog_edit_preserves_code_and_checks_the_full_archive(self):
         config = self.project / "rapid.json"
         settings = json.loads(config.read_bytes())

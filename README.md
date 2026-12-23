@@ -52,9 +52,11 @@ Rapid recompiles the complete package catalog and regenerates its Swift symbols 
 
 ### Editing shared constants
 
-For simulator Debug builds, run `make constants` once and add `"constantFiles": {"Components": "Library/Sources/Components/Metrics.swift"}` to the example configuration. Remove `Components` from `incremental` to use this option. Each entry selects one file in a package module.
+For simulator Debug builds, run `make constants` once and add `"constantFiles": {"Components": "Library/Sources/Components/Metrics.swift"}` to the example configuration. Each entry selects one file in a package module. Either remove `Components` from `incremental` or give it an `incrementalBatches` count.
 
 Rapid compiles that file from the original source. While compiling the interface and sibling files it puts the same values in private function bodies. This keeps values out of the serialized declarations. A same-width edit to a decimal integer can then reuse the other objects. Check `constant_files` in the JSON result for the decision.
+
+With grouped compilation, the driver keeps a complete set of objects for the projected sources. It links the original initializer from a separate compiler job. An edit to a sibling can reuse its unchanged groups. Changing the initializer starts a new batch history the next time a sibling changes.
 
 The syntax check accepts simple enums and numeric extensions with explicitly typed `static let` properties of type `CGFloat` or `Double`. Other files use ordinary compilation. Changes to the declaration, other sources, compiler inputs or job grouping prevent sibling reuse. Compare the resulting app against a clean build with this option removed when adopting it.
 

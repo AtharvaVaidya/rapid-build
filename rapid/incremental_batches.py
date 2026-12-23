@@ -62,7 +62,7 @@ def clear(folder):
             path.unlink()
 
 
-def run(tool, cmd, name, folder, cwd, mapping, order, count, changed, virtual):
+def run(tool, cmd, name, folder, cwd, mapping, order, count, changed, virtual, *, overlay=None):
     relative = folder.relative_to(cwd)
     groups = folder / "groups.json"
     records = folder / "requests"
@@ -70,8 +70,9 @@ def run(tool, cmd, name, folder, cwd, mapping, order, count, changed, virtual):
              "-Xfrontend", "-disable-incremental-llvm-codegen",
              "-Xfrontend", "-rapid-job-records=" + str(relative / "requests")]
     if virtual:
-        flags += ["-Xfrontend", "-rapid-source-map=" + str(relative / "paths.map"),
-                  "-Xfrontend", "-vfsoverlay", "-Xfrontend", str(relative / "files.json")]
+        flags += ["-Xfrontend", "-rapid-source-map=" + str(relative / "paths.map")]
+    if virtual or overlay:
+        flags += ["-Xfrontend", "-vfsoverlay", "-Xfrontend", str(overlay or relative / "files.json")]
 
     def execute(number, label):
         records.mkdir()

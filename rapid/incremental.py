@@ -54,12 +54,14 @@ def options(compiler, name):
     return flags
 
 
-def inputs(compiler, name):
+def inputs(compiler, name, constant):
     cwd = compiler.build.root
     mapping, aliases, versions = {}, {}, {}
     for path, output in compiler.objects[name].items():
         p = Path(path)
         label = str(p.relative_to(cwd)) if cwd in p.parents else path
+        if constant and path == constant.source:
+            output = compiler.root / name / output.name
         relative = output.relative_to(cwd)
         mapping[label] = {"object": str(relative),
                           "swift-dependencies": str(relative.with_suffix(".swiftdeps"))}
@@ -117,7 +119,10 @@ def compile_objects(compiler, name, count):
     cwd = compiler.build.root
     folder = compiler.root / name
     relative = folder.relative_to(cwd)
-    mapping, aliases, versions = inputs(compiler, name)
+    constant = compiler.constants.get(name)
+    if constant and constant.restored:
+        return
+    mapping, aliases, versions = inputs(compiler, name, constant)
     upstream = [(n, units.exports[n]) for n in compiler.closure[name]]
     batches = CONFIG.get("incrementalBatches", {}).get(name)
     if batches:
@@ -125,8 +130,10 @@ def compile_objects(compiler, name, count):
         order = ordered_inputs(mapping, cwd, batches)
     else:
         order = list(mapping)
-    key = digest(packed(["driver-v4", str(cwd), name, units.common, units.asset_key, upstream,
-                         mapping, aliases, order, batches]))
+    # Only the dedicated constant action can reuse a different initializer.
+    projection = digest(constant.projected) if constant else None
+    key = digest(packed(["driver-v5", str(cwd), name, units.common, units.asset_key, upstream,
+                         mapping, aliases, order, batches, projection]))
     seed = compiler.tool.state / "incremental" / key
     start = time.monotonic()
     changed = None
@@ -144,7 +151,9 @@ def compile_objects(compiler, name, count):
         atomic_bytes(folder / "paths.map", data)
     if batches:
         from incremental_batches import run
-        written = run(compiler.tool, cmd, name, folder, cwd, mapping, order, batches, changed, bool(aliases))
+        overlay = constant.overlay.relative_to(cwd) if constant else None
+        written = run(compiler.tool, cmd, name, folder, cwd, mapping, order, batches, changed,
+                      bool(aliases), overlay=overlay)
     else:
         cmd.extend(order)
         if aliases or predict:
