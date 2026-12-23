@@ -47,6 +47,7 @@ typedef struct Node {
     Pool *pool;
     int fd, valid;
     unsigned depth, count;
+    struct timespec latest;
     uint8_t digest[CC_SHA256_DIGEST_LENGTH];
     struct Node *child, *next;
 } Node;
@@ -54,6 +55,13 @@ typedef struct Node {
 int source_ignored(const char *name) {
     return !strcmp(name, ".git") || !strcmp(name, ".build") || !strcmp(name, ".swiftpm") ||
            !strcmp(name, "xcuserdata") || !strcmp(name, ".DS_Store");
+}
+
+static void observe(struct timespec *latest, struct timespec changed) {
+    if (changed.tv_sec > latest->tv_sec ||
+        (changed.tv_sec == latest->tv_sec && changed.tv_nsec > latest->tv_nsec)) {
+        *latest = changed;
+    }
 }
 
 static int visit(Node *parent);
@@ -134,6 +142,7 @@ static int visit(Node *parent) {
                 !strcmp(name, ".") || !strcmp(name, "..")) goto invalid;
             position += row->length;
             if (source && source_ignored(name)) continue;
+            if (source && row->type == VREG) observe(&parent->latest, row->changed);
             if (!source && depth == 0 && strcmp(name, "checkouts") && strcmp(name, "artifacts")) continue;
             if (!source && depth == 0 && row->type != VDIR) goto invalid;
             CC_SHA256_Update(&hash, &depth, sizeof(depth));
@@ -175,13 +184,14 @@ static int finish(Node *node, CC_SHA256_CTX *hash) {
     while (child) {
         Node *next = child->next;
         if (!finish(child, hash)) ok = 0;
+        if (node->pool->source) observe(&node->latest, child->latest);
         free(child);
         child = next;
     }
     return ok;
 }
 
-static int tree_generation(const char *root, int source, uint8_t result[32]) {
+static int tree_generation(const char *root, uint8_t result[32], struct timespec *latest) {
     int fd = open(root, O_RDONLY | O_CLOEXEC | O_DIRECTORY | O_NOFOLLOW);
     if (fd < 0) return 0;
     struct statfs fs;
@@ -195,21 +205,22 @@ static int tree_generation(const char *root, int source, uint8_t result[32]) {
         CC_SHA256_Update(&hash, &st.st_ino, sizeof(st.st_ino));
         Pool pool = {
             .group = dispatch_group_create(), .volume = st.st_dev,
-            .source = source, .slots = pendingLimit, .directories = 0
+            .source = latest != NULL, .slots = pendingLimit, .directories = 0
         };
         Node node = {.pool = &pool, .fd = fd};
         node.valid = visit(&node);
         dispatch_group_wait(pool.group, DISPATCH_TIME_FOREVER);
         dispatch_release(pool.group);
         ok = finish(&node, &hash) && CC_SHA256_Final(result, &hash);
+        if (ok && latest) observe(latest, node.latest);
     }
     return !close(fd) && ok;
 }
 
 int package_generation(const char *root, uint8_t result[32]) {
-    return tree_generation(root, 0, result);
+    return tree_generation(root, result, NULL);
 }
 
-int source_generation(const char *root, uint8_t result[32]) {
-    return tree_generation(root, 1, result);
+int source_generation(const char *root, uint8_t result[32], struct timespec *latest) {
+    return latest && tree_generation(root, result, latest);
 }

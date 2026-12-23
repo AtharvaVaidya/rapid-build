@@ -350,19 +350,29 @@ private func verify(_ args: [String], driver: String) throws -> Report {
 
     // This stamp lives only for one invocation. It brackets the full byte checks
     // on both the sources and products. Unsupported filesystems use two reads.
-    @Sendable func sourceStamp() throws -> Data? {
+    @Sendable func sourceStamp(_ latest: inout timespec) throws -> Data? {
         var result = Data()
         for relative in p.roots {
             let path = root + "/" + relative
             guard try resolved(path) == path else { throw Miss() }
             var bytes = [UInt8](repeating: 0, count: 32)
-            guard source_generation(path, &bytes) == 1 else { return nil }
+            guard source_generation(path, &bytes, &latest) == 1 else { return nil }
             result.append(contentsOf: bytes)
         }
         return result
     }
 
-    let before = try sourceStamp()
+    var latest = timespec()
+    let before = try sourceStamp(&latest)
+    // A more recent file makes an edit likely. Check source bytes first so a
+    // miss can start planning without reading two app bundles. Timestamps can
+    // change even for identical content, so they never decide a hit or a miss.
+    var receipt = stat()
+    guard lstat(cache + "/recent.json", &receipt) == 0 else { throw Miss() }
+    let written = receipt.st_mtimespec
+    let sourcesFirst = before != nil && (latest.tv_sec, latest.tv_nsec) > (written.tv_sec, written.tv_nsec)
+    if sourcesFirst { try verifyTree(root, roots: p.roots, input: p.files) }
+
     @Sendable func checkMetadata() throws {
         try verifyTools(p.tools)
         let sources = try fs.contentsOfDirectory(atPath: driver).filter { $0.hasSuffix(".py") }
@@ -375,7 +385,7 @@ private func verify(_ args: [String], driver: String) throws -> Report {
     let inputs: [@Sendable () throws -> Void] = [checkMetadata, checkMirror]
     let products = [p.product, p.report.product]
     try verifyAll(inputs.count) { try inputs[$0]() }
-    try verifyAll(products.count + (before == nil ? 0 : 1)) { i in
+    try verifyAll(products.count + (before != nil && !sourcesFirst ? 1 : 0)) { i in
         if i == products.count {
             try verifyTree(root, roots: p.roots, input: p.files)
         } else {
@@ -383,7 +393,8 @@ private func verify(_ args: [String], driver: String) throws -> Report {
         }
     }
     let final = inputs + [{
-        if let before, try sourceStamp() != before { throw Miss() }
+        var last = timespec()
+        if let before, try sourceStamp(&last) != before { throw Miss() }
     }]
     try verifyAll(final.count) { try final[$0]() }
     return p.report

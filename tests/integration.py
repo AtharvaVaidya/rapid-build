@@ -271,6 +271,12 @@ class ProjectTests(unittest.TestCase):
         self.title.write_bytes(b"!" + original[1:])
         os.utime(self.title, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
         self.assertFalse(matches())
+        # Even a receipt timestamp in the future cannot hide a content change.
+        receipt = cache / "recent.json"
+        meta = receipt.stat()
+        os.utime(receipt, ns=(meta.st_atime_ns, meta.st_mtime_ns + 60_000_000_000))
+        self.assertFalse(matches())
+        os.utime(receipt, ns=(meta.st_atime_ns, meta.st_mtime_ns))
         self.title.write_bytes(original)
         self.assertTrue(matches())
         extra = self.folder / "Extra.swift"
