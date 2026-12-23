@@ -260,7 +260,13 @@ class Compiler:
         outputs = self.objects[name]
         # Relative environment include paths depend on the invoking directory.
         include_env = ("CPATH", "C_INCLUDE_PATH", "CPLUS_INCLUDE_PATH", "OBJC_INCLUDE_PATH", "OBJCPLUS_INCLUDE_PATH")
-        if len(batch) == 1 or any(key in os.environ for key in include_env):
+        # The toolchain launcher may supply an absolute CPATH even in a clean
+        # environment. An empty path component also denotes the current directory.
+        if len(batch) == 1 or any(
+            not os.path.isabs(path)
+            for key in include_env if key in os.environ
+            for path in os.environ[key].split(os.pathsep)
+        ):
             for source in batch:
                 dest = outputs[source]
                 self.tool.run(f"{name}.{dest.stem}", [*flags, "-c", source, "-o", dest], dest.with_suffix(".log"))

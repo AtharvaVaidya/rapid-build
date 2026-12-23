@@ -75,8 +75,28 @@ class NativeBatchTests(unittest.TestCase):
 
     def test_inherited_search_paths_preserve_the_working_directory(self):
         files = self.sources()
-        os.environ["CPATH"] = "."
-        self.build(files, "relative", 12)
+        for i, value in enumerate((".", "inc", "", ":/a", "/a:", "/a::/b", "/b:local/include")):
+            with self.subTest(value=value):
+                self.calls.clear()
+                os.environ["CPATH"] = value
+                self.build(files, f"relative-{i}", 12)
+                self.assertEqual([cwd for _, _, cwd in self.calls], [None, None])
+
+    def test_absolute_include_paths_keep_grouped_builds(self):
+        files = self.sources()
+        directory = self.root / "includes with spaces"
+        directory.mkdir()
+        (directory / "external.h").write_text("#define SECOND 19\n")
+        files[1].write_text('#include <external.h>\nint g(void) { return SECOND; }\n')
+        os.environ["CPATH"] = os.pathsep.join(map(str, [self.root, directory]))
+        reference = self.build(files, "absolute-one", 1)
+        self.calls.clear()
+        self.assertEqual(reference, self.build(files, "absolute-batch", 12))
+        self.assertEqual(len(self.calls), 1)
+        self.assertIn("-fintegrated-cc1", self.calls[0][1])
+        os.environ["C_INCLUDE_PATH"] = "relative"
+        self.calls.clear()
+        self.assertEqual(reference, self.build(files, "mixed", 12))
         self.assertEqual([cwd for _, _, cwd in self.calls], [None, None])
 
     def test_diagnostics_and_partial_outputs(self):
