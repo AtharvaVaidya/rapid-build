@@ -224,7 +224,9 @@ class ProjectTests(unittest.TestCase):
             path.write_bytes(b"before")
         flags = ["--packages=" + str(mirror), "--config=rapid.json"]
         first = self.build(flags=flags)
-        self.assertEqual(self.build(flags=flags)["cache"], "local")
+        repeated = self.build(flags=flags)
+        self.assertEqual(repeated["cache"], "local")
+        self.assertEqual(repeated["build_service"], "unused")
         for path in inputs:
             stamp = path.stat()
             path.write_bytes(b"marked")
@@ -234,6 +236,17 @@ class ProjectTests(unittest.TestCase):
             self.assertNotEqual(edited["key"], first["key"])
             self.assertIn("Components", edited["compiled_units"])
             first = edited
+        # Moving bytes between paths without writing them must invalidate a direct hit.
+        renamed = binary.with_name("Renamed")
+        binary.rename(renamed)
+        moved = self.build(flags=flags)
+        self.assertEqual(moved["cache"], "miss")
+        self.assertNotEqual(moved["key"], first["key"])
+        self.assertEqual(self.build(flags=flags)["build_service"], "unused")
+        renamed.unlink()
+        deleted = self.build(flags=flags)
+        self.assertEqual(deleted["cache"], "miss")
+        self.assertNotEqual(deleted["key"], moved["key"])
         (self.project / "rapid.json").write_text("{}")
         self.build(flags=flags, expect_failure=True)
 

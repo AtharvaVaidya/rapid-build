@@ -384,7 +384,14 @@ private func verify(_ args: [String], driver: String) throws -> Report {
 
     let inputs: [@Sendable () throws -> Void] = [checkMetadata, checkMirror]
     let products = [p.product, p.report.product]
-    try verifyAll(inputs.count) { try inputs[$0]() }
+    // A direct hit serves an existing app. No build action consumes package files.
+    // Compare the recorded generation after checking both apps. When a mirror
+    // needs a content walk, retain the checks on both sides of verification.
+    if p.generation != nil {
+        try checkMetadata()
+    } else {
+        try verifyAll(inputs.count) { try inputs[$0]() }
+    }
     try verifyAll(products.count + (before != nil && !sourcesFirst ? 1 : 0)) { i in
         if i == products.count {
             try verifyTree(root, roots: p.roots, input: p.files)
