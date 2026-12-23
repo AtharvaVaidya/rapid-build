@@ -13,6 +13,8 @@ from store import stream_hash, tree
 
 def configured(compiler):
     modules = CONFIG.get("incremental", [])
+    if type(CONFIG.get("earlyPrimary", False)) is not bool:
+        raise ValueError("earlyPrimary must be a boolean")
     if compiler.tool.release or compiler.tool.destination != "simulator":
         return set()
     if (not isinstance(modules, list) or set(modules) - compiler.modules.keys()
@@ -80,11 +82,14 @@ def read(seed, key, folder, versions, mapping):
         raise ValueError("Compiler state failed verification")
     for child in files.iterdir():
         clone(child, folder / child.name)
+    changed = []
     for source, current in versions.items():
         if record["versions"][source] != current:
             # Source timestamps can be restored by a checkout. A changed input must
             # have its object rebuilt even if its size and timestamp were preserved.
             (folder / Path(mapping[source]["object"]).name).unlink()
+            changed.append(source)
+    return changed[0] if len(changed) == 1 else None
 
 
 def driver_options(count):
@@ -112,8 +117,9 @@ def compile_objects(compiler, name, count):
     key = digest(packed(["driver-v2", str(cwd), name, units.common, units.asset_key, upstream, mapping, prefixes]))
     seed = compiler.tool.state / "incremental" / key
     start = time.monotonic()
+    changed = None
     if not units.args.rebuild:
-        read(seed, key, folder, versions, mapping)
+        changed = read(seed, key, folder, versions, mapping)
     master = {"swift-dependencies": str(relative / "build.swiftdeps")}
     atomic_json(folder / "map.json", {"": master, **mapping})
     flags = options(compiler, name)
@@ -121,9 +127,14 @@ def compile_objects(compiler, name, count):
         flags += ["-file-prefix-map", path + "=" + alias]
     cmd = [compiler.tool.bin / "swiftc", *driver_options(count), "-output-file-map", relative / "map.json",
            *flags, *mapping]
-    compiler.tool.run(name + ".incremental", cmd, folder / "driver.log", cwd=cwd)
+    early = False
+    if CONFIG.get("earlyPrimary"):
+        from early_primary import dispatch
+        early = dispatch(compiler.tool, cmd, flags, folder, cwd, mapping, changed if count >= 3 else None, name)
+    else:
+        compiler.tool.run(name + ".incremental", cmd, folder / "driver.log", cwd=cwd)
     written = compiled_count(folder / "driver.log")
-    units.driver_jobs[name] = (seed, key, folder, versions, written, time.monotonic() - start)
+    units.driver_jobs[name] = (seed, key, folder, versions, written, time.monotonic() - start, early)
 
 
 def seal(record):
@@ -131,12 +142,12 @@ def seal(record):
 
 
 def statistics(job):
-    _, _, _, versions, written, duration = job
-    return {"inputs": len(versions), "compiled": written, "seconds": duration}
+    _, _, _, versions, written, duration, early = job
+    return {"inputs": len(versions), "compiled": written, "seconds": duration, "early": early}
 
 
 def save(job):
-    seed, key, folder, versions, _, _ = job
+    seed, key, folder, versions, _, _, _ = job
     seed.parent.mkdir(exist_ok=True)
     with tempfile.TemporaryDirectory(dir=seed.parent, prefix="stage-") as scratch:
         stage = Path(scratch) / "entry"

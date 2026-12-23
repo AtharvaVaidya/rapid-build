@@ -162,6 +162,56 @@ class ProjectTests(unittest.TestCase):
         self.assertEqual(renamed["cache"], "miss")
         self.assert_matches_clean(renamed)
 
+    def test_early_primary_keeps_dependency_scheduling_and_recovers(self):
+        config = self.project / "rapid.json"
+        settings = json.loads(config.read_bytes())
+        settings["earlyPrimary"] = True
+        settings["batches"]["Components"] = 3
+        config.write_text(json.dumps(settings))
+        first = self.build()
+        self.assertFalse(first["incremental"]["Components"]["early"])
+        self.title.write_text('func title() -> String { "Revised" }\n')
+        edited = self.build()
+        self.assertTrue(edited["incremental"]["Components"]["early"], edited)
+        self.assertEqual(edited["incremental"]["Components"]["compiled"], 1)
+        self.assert_matches_clean(edited)
+        product = Path(edited["product"])
+        before = files(product)
+        self.title.write_text("func title() -> String {")
+        self.assertIn("diagnostics", self.build(expect_failure=True))
+        self.assertEqual(files(product), before)
+        self.assertFalse((self.data / "Rapid.noindex/entries/txn-active").exists())
+
+        self.title.write_text('func title(_ n: Int = 7) -> String { "Value \\(n)" }\n')
+        updated = self.build()
+        self.assertTrue(updated["incremental"]["Components"]["early"], updated)
+        self.assertGreater(updated["incremental"]["Components"]["compiled"], 1)
+        self.assert_matches_clean(updated)
+
+        self.title.write_text('func title() -> String { "Multiple" }\n')
+        other = next(p for p in self.folder.glob("*.swift") if "enum Metrics" in p.read_text())
+        other.write_text(other.read_text().replace("= 12", "= 18"))
+        multiple = self.build()
+        self.assertFalse(multiple["incremental"]["Components"]["early"])
+        self.assert_matches_clean(multiple)
+
+    def test_early_primary_opaque_change_matches_clean_app(self):
+        config = self.project / "rapid.json"
+        settings = json.loads(config.read_bytes())
+        settings["earlyPrimary"] = True
+        settings["batches"]["Components"] = 3
+        config.write_text(json.dumps(settings))
+        self.title.write_text('func title() -> String { label().description }\n')
+        helper = self.folder / "Label.swift"
+        helper.write_text('func label() -> some CustomStringConvertible { 42 }\n')
+        initial = self.build()
+        before = files(Path(initial["product"]))
+        helper.write_text('func label() -> some CustomStringConvertible { "A longer label here" }\n')
+        edited = self.build()
+        self.assertTrue(edited["incremental"]["Components"]["early"], edited)
+        self.assertNotEqual(before["Counter"], files(Path(edited["product"]))["Counter"])
+        self.assert_matches_clean(edited)
+
     def test_package_changes_cannot_hit_even_with_restored_mtime(self):
         mirror = self.work / "mirror"
         checkout = mirror / "checkouts/Lib"

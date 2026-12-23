@@ -77,6 +77,9 @@ def write_receipt(args, compiler, files, report):
     if CONFIG.get("constantFiles"):
         from constants import checker
         pinned.append(checker())
+    if CONFIG.get("earlyPrimary"):
+        from early_primary import helper
+        pinned.append(helper())
     product = args.products.store.products / report["key"] / source.name
     receipt = product.parent / "receipt.json"
     pinned.extend([receipt, cache / (source.parent.name + "-" + source.name + ".json")])

@@ -2,7 +2,7 @@ SHELL = /bin/sh
 
 .PHONY: all test verify constants
 
-all: .build/recent
+all: .build/recent .build/primary
 
 constants: .build/constants
 
@@ -12,6 +12,10 @@ constants: .build/constants
 	xcrun --sdk macosx swiftc -parse-as-library -swift-version 6 -warnings-as-errors \
 		-module-cache-path .build/syntax-modules -I "$$host" -L "$$host" \
 		-Xlinker -rpath -Xlinker "$$host" $< -o $@
+
+.build/primary: Sources/Primary.c
+	@mkdir -p .build
+	xcrun --sdk macosx clang -std=c17 -O2 -Wall -Wextra -Werror $< -o $@
 
 .build/Generation.o: Sources/Generation.c Sources/Generation.h
 	@mkdir -p .build
