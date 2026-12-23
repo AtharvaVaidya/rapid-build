@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import platform
 import plistlib
+import re
 import shutil
 import stat
 import subprocess
@@ -125,7 +126,37 @@ def inventory(target: str, root: Path = ROOT) -> dict[str, str]:
     return inventory_roots([*CONFIG["inputs"], *TARGETS[target]["inputs"]], root)
 
 
+def source_digests(root, roots):
+    """Read exact file contents in parallel when the native helper supports the tree."""
+    helper = HERE.parent / ".build/recent"
+    if not roots or not helper.is_file():
+        return None
+    result = subprocess.run([helper, "--input-digests", root, *roots], capture_output=True)
+    if result.returncode:
+        return None
+    count, *rows = result.stdout.split(b"\0")
+    if not rows or rows.pop() or count != str(len(rows)).encode():
+        raise ValueError("Incomplete input inventory")
+    files = {}
+    for row in rows:
+        key, name = row[:64], row[64:].decode()
+        if not name or not re.fullmatch(b"[0-9a-f]{64}", key):
+            raise ValueError("Invalid input inventory")
+        value = key.decode("ascii")
+        if files.setdefault(name, value) != value:
+            raise ValueError("Overlapping input changed during inventory")
+    return files
+
+
 def inventory_roots(roots, root: Path = ROOT) -> dict[str, str]:
+    names = [str(Path(r)) for r in roots]
+    native = source_digests(root, names)
+    if native is not None:
+        return native
+    return portable_inventory(names, root)
+
+
+def portable_inventory(roots, root):
     files = {}
     prefix = len(str(root)) + 1
     for folder in roots:

@@ -39,7 +39,7 @@ private final class Results: @unchecked Sendable {
     }
 }
 
-private func inputs(_ root: String) throws -> [Input] {
+private func inputs(_ root: String, source: String? = nil) throws -> [Input] {
     var entries = [Input]()
     func visit(_ path: String, _ relative: String) throws {
         var st = stat()
@@ -60,7 +60,7 @@ private func inputs(_ root: String) throws -> [Input] {
                     String(bytes: $0.prefix(length), encoding: .utf8)
                 }
                 guard let name else { throw Miss() }
-                if name != "." && name != ".." {
+                if name != "." && name != ".." && (source == nil || source_ignored(name) == 0) {
                     try visit(path + "/" + name, relative + "/" + name)
                 }
             }
@@ -68,7 +68,7 @@ private func inputs(_ root: String) throws -> [Input] {
             throw Miss()
         }
     }
-    try visit(root, "")
+    try visit(root, source ?? "")
     return entries
 }
 
@@ -90,6 +90,36 @@ private struct Block {
         }
         return Data(SHA256.hash(data: data))
     }
+}
+
+/// Return one SHA-256 per source file. Bundle inventories use a different shape
+/// and include all directory entries, even ones ignored by the source walk.
+func sourceDigests(_ base: String, roots: [String]) throws -> Data {
+    let files = try roots.flatMap { root in
+        let path = base + "/" + root
+        guard try resolved(path) == path else { throw Miss() }
+        return try inputs(path, source: root)
+    }
+    let hashes = Results(count: files.count)
+    // Limit simultaneous full-file allocations. The portable reader handles
+    // large assets and paths that cannot be represented as UTF-8.
+    guard files.allSatisfy({ (0...8388608).contains($0.size) }) else { throw Miss() }
+    let width = min(8, files.count)
+    DispatchQueue.concurrentPerform(iterations: width) { worker in
+        for i in stride(from: worker, to: files.count, by: width) {
+            let file = files[i]
+            let block = Block(file: file, offset: 0, size: Int(file.size))
+            if let hash = try? block.hash() { hashes.set(hash, at: i) }
+        }
+    }
+    // Preserve pathname bytes, including line breaks and Unicode normalization.
+    var result = Data("\(files.count)\0".utf8)
+    for (i, file) in files.enumerated() {
+        result.append(contentsOf: try hashes.hex(i).utf8)
+        result.append(contentsOf: file.relative.utf8)
+        result.append(0)
+    }
+    return result
 }
 
 /// Use the same receipt format as the portable verifier. Size binds the final block.

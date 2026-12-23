@@ -411,6 +411,11 @@ private func verify(_ args: [String], driver: String) throws -> Report {
 private struct Recent {
     static func main() {
         do {
+            if CommandLine.arguments.count >= 4 && CommandLine.arguments[1] == "--input-digests" {
+                let roots = Array(CommandLine.arguments.dropFirst(3))
+                FileHandle.standardOutput.write(try sourceDigests(CommandLine.arguments[2], roots: roots))
+                return
+            }
             if CommandLine.arguments.count == 3 && CommandLine.arguments[1] == "--mirror" {
                 print(try mirrorFingerprint(CommandLine.arguments[2]))
                 return
