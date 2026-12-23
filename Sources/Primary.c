@@ -64,9 +64,31 @@ static int accept(char **argv, const char *out, const char *deps) {
     return 1;
 }
 
+// Keep the complete physical request. The caller checks the ordered inputs,
+// co-primary set and outputs against the clean invocation after the job exits.
+static int record_job(int argc, char **argv, int flag, const char *dir) {
+    char path[PATH_MAX];
+    if (!path_with_suffix(path, dir, "/request.XXXXXX")) return 0;
+    int fd = mkstemp(path);
+    if (fd < 0) return 0;
+    FILE *record = fdopen(fd, "wb");
+    if (!record) {
+        close(fd);
+        return 0;
+    }
+    int ok = 1;
+    for (int i = 0; i < argc && ok; ++i) {
+        size_t len = strlen(argv[i]) + 1;
+        ok = fwrite(argv[i], 1, len, record) == len;
+    }
+    if (fclose(record) || !ok) return 0;
+    memmove(argv + flag, argv + flag + 1, (size_t)(argc - flag) * sizeof(*argv));
+    return 1;
+}
+
 // Keep real paths in the driver's dependency graph. Only the frontend sees
 // the overlay names, so file literals and serialized modules agree.
-static int remap(int argc, char **argv, int flag, const char *path) {
+static int remap(int argc, char **argv, int flag, const char *path, int expected) {
     if (flag + 2 >= argc || strcmp(argv[flag + 1], "-vfsoverlay") || !regular(argv[flag + 2]))
         return 0;
     int fd = open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK | O_NOFOLLOW);
@@ -87,7 +109,7 @@ static int remap(int argc, char **argv, int flag, const char *path) {
     size_t size = 0;
     while (i < flag) {
         if (!strcmp(argv[i], "-primary-file")) {
-            if (++primary != 1 || ++i == flag || argv[i][0] == '-') {
+            if (++primary > expected || ++i == flag || argv[i][0] == '-') {
                 count = 0;
                 break;
             }
@@ -104,7 +126,7 @@ static int remap(int argc, char **argv, int flag, const char *path) {
     }
     // Reject response files, reordered sources and partial records. Do not
     // pass a physical filename through if the driver's job format changes.
-    int ok = count && primary == 1 && i < flag && !strcmp(argv[i], "-emit-reference-dependencies-path")
+    int ok = count && primary == expected && i < flag && !strcmp(argv[i], "-emit-reference-dependencies-path")
              && fgetc(file) == EOF && !ferror(file);
     free(source);
     fclose(file);
@@ -121,28 +143,41 @@ int main(int argc, char **argv) {
     if (argc > 3 && !strcmp(argv[1], "-frontend") && !strcmp(argv[2], "-c")) {
         const char *out = NULL, *deps = NULL;
         static const char prefix[] = "-rapid-source-map=";
-        int primaries = 0, isolated = 0, map = 0;
+        static const char batch[] = "-rapid-job-records=";
+        int primaries = 0, isolated = 0, map = 0, trace = 0;
         for (int i = 3; i < argc; i++) {
             if (!strcmp(argv[i], "-o") && i + 1 < argc) out = argv[++i];
             else if (!strcmp(argv[i], "-emit-reference-dependencies-path") && i + 1 < argc) deps = argv[++i];
             else if (!strcmp(argv[i], "-primary-file")) primaries++;
             else if (!strcmp(argv[i], "-disable-incremental-llvm-codegen")) isolated++;
-            else if (!strncmp(argv[i], prefix, sizeof(prefix) - 1)) {
+            else if (!strncmp(argv[i], batch, sizeof(batch) - 1)) {
+                if (trace) return 2;
+                trace = i;
+            } else if (!strncmp(argv[i], prefix, sizeof(prefix) - 1)) {
                 if (map) return 2;
                 map = i;
             }
+        }
+        if (trace) {
+            if (!out || !deps || !primaries || isolated != 1 ||
+                !record_job(argc, argv, trace, argv[trace] + sizeof(batch) - 1)) {
+                fprintf(stderr, "Cannot record incremental job\n");
+                return 2;
+            }
+            --argc;
+            if (map > trace) --map;
         }
         if (map) {
             launch = calloc((size_t)argc + 1, sizeof(*launch));
             if (!launch) return 2;
             memcpy(launch, argv, (size_t)argc * sizeof(*argv));
-            if (!out || !deps || primaries != 1 ||
-                !remap(argc, launch, map, argv[map] + sizeof(prefix) - 1)) {
+            if (!out || !deps || !primaries || (!trace && primaries != 1) ||
+                !remap(argc, launch, map, argv[map] + sizeof(prefix) - 1, primaries)) {
                 fprintf(stderr, "Cannot verify source order for incremental compilation\n");
                 return 2;
             }
         }
-        if (out && deps && primaries == 1 && isolated == 1) {
+        if (!trace && out && deps && primaries == 1 && isolated == 1) {
             int result = accept(argv, out, deps);
             if (result != 0) return result < 0;
         }

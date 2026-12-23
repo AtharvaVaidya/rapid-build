@@ -292,6 +292,55 @@ class ProjectTests(unittest.TestCase):
         self.assertNotEqual(before["Counter"], files(Path(edited["product"]))["Counter"])
         self.assert_matches_clean(edited)
 
+    def test_rebuild_same_batch_on_opaque_changes_and_check_clean_output(self):
+        config = self.project / "rapid.json"
+        settings = json.loads(config.read_bytes())
+        settings.update(incrementalBatches={"Components": 2}, canonicalSources=True,
+                        sourceEnvironment="COUNTER_ROOT", earlyPrimary=True)
+        config.write_text(json.dumps(settings))
+        # Keep caller and callee in the same size class, between the two other inputs.
+        pad = "// " + " " * 100 + "\n"
+        self.title.write_text(pad + 'func title() -> String { label().description }\n')
+        helper = self.folder / "Label.swift"
+        helper.write_text(pad + 'func label() -> some CustomStringConvertible { 42 }\n')
+        initial = self.build()
+        self.assertEqual(initial["incremental"]["Components"]["compiled"], 4)
+        before = files(Path(initial["product"]))
+        stamps = helper.stat()
+        helper.write_text(pad + 'func label() -> some CustomStringConvertible { "a new label" }\n')
+        os.utime(helper, ns=(stamps.st_atime_ns, stamps.st_mtime_ns))
+        edited = self.build()
+        self.assertEqual(edited["incremental"]["Components"]["compiled"], 2)
+        self.assertFalse(edited["incremental"]["Components"]["early"])
+        after = files(Path(edited["product"]))
+        self.assertNotEqual(before["Counter"], after["Counter"])
+        self.assert_matches_clean(edited)
+        helper.write_text(pad + 'func label() -> some CustomStringConvertible { \n')
+        self.assertIn("diagnostics", self.build(expect_failure=True))
+        self.assertEqual(files(Path(edited["product"])), after)
+        helper.write_text(pad + 'func label() -> some CustomStringConvertible { 21 }\n')
+        repaired = self.build()
+        self.assertEqual(repaired["incremental"]["Components"]["compiled"], 2)
+        self.assert_matches_clean(repaired)
+
+    def test_batch_dependency_change_and_multiple_edits_match_clean_output(self):
+        config = self.project / "rapid.json"
+        settings = json.loads(config.read_bytes())
+        settings["incrementalBatches"] = {"Components": 2}
+        config.write_text(json.dumps(settings))
+        # The caller is in a different batch. A signature change dirties both groups.
+        pad = "// " + " " * 100 + "\n"
+        self.title.write_text(pad + 'func title() -> String { "Before" }\n')
+        self.build()
+        self.title.write_text(pad + 'func title(_ n: Int = 3) -> String { "Version \\(n)" }\n')
+        updated = self.build()
+        self.assertGreaterEqual(updated["incremental"]["Components"]["compiled"], 3)
+        self.assert_matches_clean(updated)
+        self.title.write_text(pad + 'func title() -> String { "Multiple" }\n')
+        other = self.folder / "Metrics.swift"
+        other.write_text(other.read_text().replace("= 12", "= 19"))
+        self.assert_matches_clean(self.build())
+
     def test_package_changes_cannot_hit_even_with_restored_mtime(self):
         mirror = self.work / "mirror"
         checkout = mirror / "checkouts/Lib"

@@ -21,6 +21,10 @@ def configured(compiler):
     if (not isinstance(modules, list) or set(modules) - compiler.modules.keys()
             or set(modules) & compiler.primary_modules):
         raise ValueError("Expected names of regular Swift modules for incremental compilation")
+    batches = CONFIG.get("incrementalBatches", {})
+    if (not isinstance(batches, dict) or not batches.keys() <= set(modules)
+            or any(type(n) is not int or not 1 <= n <= 64 for n in batches.values())):
+        raise ValueError("Expected a batch count from 1 to 64 for each selected incremental module")
     return set(modules)
 
 
@@ -115,7 +119,14 @@ def compile_objects(compiler, name, count):
     relative = folder.relative_to(cwd)
     mapping, aliases, versions = inputs(compiler, name)
     upstream = [(n, units.exports[n]) for n in compiler.closure[name]]
-    key = digest(packed(["driver-v3", str(cwd), name, units.common, units.asset_key, upstream, mapping, aliases]))
+    batches = CONFIG.get("incrementalBatches", {}).get(name)
+    if batches:
+        from incremental_batches import ordered_inputs
+        order = ordered_inputs(mapping, cwd, batches)
+    else:
+        order = list(mapping)
+    key = digest(packed(["driver-v4", str(cwd), name, units.common, units.asset_key, upstream,
+                         mapping, aliases, order, batches]))
     seed = compiler.tool.state / "incremental" / key
     start = time.monotonic()
     changed = None
@@ -125,20 +136,25 @@ def compile_objects(compiler, name, count):
     atomic_json(folder / "map.json", {"": master, **mapping})
     flags = options(compiler, name)
     cmd = [compiler.tool.bin / "swiftc", *driver_options(count), "-output-file-map", relative / "map.json",
-           *flags, *mapping]
+           *flags]
     early = False
     predict = CONFIG.get("earlyPrimary", False)
-    if aliases or predict:
-        from early_primary import dispatch
-        if aliases:
-            data = b"".join(os.fsencode(s) + b"\0" for pair in aliases.items() for s in pair)
-            atomic_bytes(folder / "paths.map", data)
-        candidate = changed if count >= 3 and predict else None
-        early = dispatch(compiler.tool, cmd, flags, folder, cwd, mapping, candidate, name,
-                         virtual=relative if aliases else None, predict=predict)
+    if aliases:
+        data = b"".join(os.fsencode(s) + b"\0" for f in order for s in (f, aliases[f]))
+        atomic_bytes(folder / "paths.map", data)
+    if batches:
+        from incremental_batches import run
+        written = run(compiler.tool, cmd, name, folder, cwd, mapping, order, batches, changed, bool(aliases))
     else:
-        compiler.tool.run(name + ".incremental", cmd, folder / "driver.log", cwd=cwd)
-    written = compiled_count(folder / "driver.log")
+        cmd.extend(order)
+        if aliases or predict:
+            from early_primary import dispatch
+            candidate = changed if count >= 3 and predict else None
+            early = dispatch(compiler.tool, cmd, flags, folder, cwd, mapping, candidate, name,
+                             virtual=relative if aliases else None, predict=predict)
+        else:
+            compiler.tool.run(name + ".incremental", cmd, folder / "driver.log", cwd=cwd)
+        written = compiled_count(folder / "driver.log")
     units.driver_jobs[name] = (seed, key, folder, versions, written, time.monotonic() - start, early)
 
 
@@ -160,7 +176,8 @@ def save(job):
         files = stage / "files"
         files.mkdir()
         for path in folder.iterdir():
-            if path.suffix in (".swiftdeps", ".priors", ".o", ".swiftmodule~", ".swiftdeps~"):
+            if path.name == "groups.json" or path.suffix in (
+                    ".swiftdeps", ".priors", ".o", ".swiftmodule~", ".swiftdeps~"):
                 if not path.is_file() or path.is_symlink():
                     raise ValueError("Invalid compiler output")
                 clone(path, files / path.name)

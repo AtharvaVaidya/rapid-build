@@ -49,7 +49,8 @@ def implementation():
     if CONFIG.get("constantFiles"):
         from constants import checker
         files.append(checker())
-    if CONFIG.get("earlyPrimary") or (CONFIG.get("canonicalSources") and CONFIG.get("incremental")):
+    if (CONFIG.get("earlyPrimary") or CONFIG.get("incrementalBatches")
+            or (CONFIG.get("canonicalSources") and CONFIG.get("incremental"))):
         from early_primary import helper
         files.append(helper())
     return digest(packed([(f.name, digest(f.read_bytes())) for f in sorted(files) if f.is_file()]))

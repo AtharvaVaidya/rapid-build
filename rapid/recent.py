@@ -77,7 +77,8 @@ def write_receipt(args, compiler, files, report):
     if CONFIG.get("constantFiles"):
         from constants import checker
         pinned.append(checker())
-    if CONFIG.get("earlyPrimary") or (CONFIG.get("canonicalSources") and CONFIG.get("incremental")):
+    if (CONFIG.get("earlyPrimary") or CONFIG.get("incrementalBatches")
+            or (CONFIG.get("canonicalSources") and CONFIG.get("incremental"))):
         from early_primary import helper
         pinned.append(helper())
     product = args.products.store.products / report["key"] / source.name
