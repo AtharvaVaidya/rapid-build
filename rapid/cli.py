@@ -28,6 +28,8 @@ def options(argv):
     p.add_argument("-jobs", type=int, default=min(os.cpu_count() or 1, 18), metavar="N")
     p.add_argument("--config", type=Path, help="Optional project description for custom layouts")
     p.add_argument("--cold", action="store_true", help="Start with empty build and import caches")
+    p.add_argument("--export-modules", action="store_true", help="Save object files and resources from a cold build")
+    p.add_argument("--export-product", action="store_true", help="Save a complete app from a cold build")
     roles = p.add_mutually_exclusive_group()
     roles.add_argument("--send-objects", dest="pair", action="store_const", const="send",
                        help="Stream part of a cold simulator build to a trusted peer on stdout")
@@ -36,10 +38,14 @@ def options(argv):
     p.add_argument("--repair", action="store_true", help="Set aside the local cache and rebuild from source")
     p.add_argument("--json", action="store_true", help="Write a machine-readable build receipt")
     p.add_argument("--version", action="version", version="Rapid 0.1-dev")
-    p.add_argument("actions", nargs="*", metavar="build|plan")
+    p.add_argument("actions", nargs="*", metavar="build|plan|relink KIT|restore KIT")
     args = p.parse_intermixed_args(argv)
     actions = [a for a in args.actions if a not in SETTINGS]
-    if actions not in ([], ["build"], ["plan"]):
+    args.reuse = None
+    if len(actions) == 2 and actions[0] in ("relink", "restore"):
+        args.reuse, kit = actions
+        args.kit = Path(kit).expanduser().resolve(strict=True)
+    elif actions not in ([], ["build"], ["plan"]):
         p.error("Unsupported action or build setting: " + " ".join(actions))
     if not 1 <= args.jobs <= 64:
         p.error("Choose 1 to 64 compile jobs")
@@ -47,6 +53,13 @@ def options(argv):
         p.error("Conflicting SDK and destination")
     args.destination = DESTINATIONS.get(args.destination, SCOPES.get(args.sdk, "simulator"))
     args.plan = actions == ["plan"]
+    export = args.export_modules or args.export_product
+    if export or args.reuse:
+        if args.destination != "simulator" or args.configuration != "Debug" or args.plan or args.pair or args.repair:
+            p.error("Saved builds require an unpaired Debug simulator build")
+        if args.reuse and (export or args.cold or not args.derivedDataPath):
+            p.error("Use a separate -derivedDataPath and omit --cold and export flags when reusing a build")
+        args.cold = export
     if args.repair and (args.plan or args.cold):
         p.error("Use --repair for a regular build")
     if args.pair:
@@ -80,23 +93,30 @@ def options(argv):
     if args.packages and (args.data == args.packages or args.data in args.packages.parents
                           or args.packages in args.data.parents):
         p.error("Keep the package mirror separate from the output directory")
+    if args.reuse and (args.data == args.kit or args.kit in args.data.parents or args.data in args.kit.parents):
+        p.error("Keep the saved build separate from the output directory")
     return args
 
 
 def main(start):
     args = options(sys.argv[1:])
     # Resolve relative flags in the caller's directory before selecting project inputs.
-    from isolate import enter
+    from isolate import check_profile, enter
     enter(args.data, start)
-    from recent import request, selection
-    args.request = request()
-    args.selected = selection()
-    os.chdir(args.project.parent)
-    if args.pair and (sys.stdout if args.pair == "send" else sys.stdin).isatty():
-        raise ValueError("Use a pipe to connect two trusted builds")
-    from native import build, check_profile
     check_profile()
-    report = build(args)
+    if args.reuse:
+        os.chdir(args.project.parent)
+        from reuse import consume
+        report = consume(args)
+    else:
+        from recent import request, selection
+        args.request = request()
+        args.selected = selection()
+        os.chdir(args.project.parent)
+        if args.pair and (sys.stdout if args.pair == "send" else sys.stdin).isatty():
+            raise ValueError("Use a pipe to connect two trusted builds")
+        from native import build
+        report = build(args)
     report["total"] = time.monotonic() - float(os.environ.get("RAPID_STARTED", start))
     if args.pair == "send":
         # A receiver can only publish after the entire build and cleanup succeeded.

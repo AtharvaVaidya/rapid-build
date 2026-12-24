@@ -54,6 +54,24 @@ def driver():
     return {path: sha(path) for path in files}
 
 
+def tool_inputs(compiler):
+    from pathlib import Path
+    from project import CONFIG
+    dev = Path(compiler["developer"])
+    sdk = Path(compiler["sdk"])
+    pinned = [dev.parent / "version.plist", sdk / "SDKSettings.plist",
+              sdk / "System/Library/CoreServices/SystemVersion.plist",
+              Path("/System/Library/CoreServices/SystemVersion.plist")]
+    if CONFIG.get("constantFiles"):
+        from constants import checker
+        pinned.append(checker())
+    if (CONFIG.get("earlyPrimary") or CONFIG.get("incrementalBatches")
+            or (CONFIG.get("canonicalSources") and CONFIG.get("incremental"))):
+        from early_primary import helper
+        pinned.append(helper())
+    return pinned
+
+
 def write_receipt(args, compiler, files, report):
     from inputs import atomic_json, read_json
     from project import CONFIG, TARGETS
@@ -67,20 +85,9 @@ def write_receipt(args, compiler, files, report):
         return
     cache = args.data / "Rapid.noindex"
     source = Path(report["product"])
-    dev = Path(compiler["developer"])
-    sdk = Path(compiler["sdk"])
-    pinned = [dev.parent / "version.plist", sdk / "SDKSettings.plist",
-              sdk / "System/Library/CoreServices/SystemVersion.plist",
-              Path("/System/Library/CoreServices/SystemVersion.plist")]
+    pinned = tool_inputs(compiler)
     if args.config:
         pinned.append(args.config)
-    if CONFIG.get("constantFiles"):
-        from constants import checker
-        pinned.append(checker())
-    if (CONFIG.get("earlyPrimary") or CONFIG.get("incrementalBatches")
-            or (CONFIG.get("canonicalSources") and CONFIG.get("incremental"))):
-        from early_primary import helper
-        pinned.append(helper())
     product = args.products.store.products / report["key"] / source.name
     receipt = product.parent / "receipt.json"
     pinned.extend([receipt, cache / (source.parent.name + "-" + source.name + ".json")])

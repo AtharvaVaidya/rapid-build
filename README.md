@@ -34,6 +34,24 @@ bin/rapid build -project /path/to/App.xcodeproj -scheme App --packages /path/to/
 - With early linking enabled, set `"predictObjects": ["Components"]` to try linking during compilation of a single edited file in a listed incremental module. This optional experiment handles a few ASCII string changes and references to numbered members. The compiler still runs. Every object in that module must match the final compiler output byte for byte. A wrong guess can cost an extra link. Unsupported edits use the regular build path.
 - `--cold` bypasses all earlier project products, module outputs and generated imports. It leaves the app and build trace in the output directory and skips writing disposable cache entries. It still uses the installed SDK, existing packages and normal filesystem caches. Build timing excludes installing the app and displaying the first frame.
 
+### Reuse a checked build in a fresh output directory
+
+Run `make`, then use either export flag or both on a Debug simulator build. Each export starts with empty project caches. Save the paths from the JSON receipt.
+
+```sh
+bin/rapid build -project App.xcodeproj --export-modules --export-product \
+  -derivedDataPath .build/producer --json
+bin/rapid relink "$relink_kit" -project App.xcodeproj -derivedDataPath .build/linked
+bin/rapid restore "$restore_kit" -project App.xcodeproj -derivedDataPath .build/restored
+```
+
+- `relink_kit` contains objects and resources. Rapid links each executable again.
+- `restore_kit` contains the finished app. Rapid checks a private copy before publishing it.
+
+Use only your own trusted exports. Keep the same driver, toolchain and package mirror, and repeat any `--config` and `--packages` options. A configuration with `canonicalSources` can relocate the source checkout. Rapid rewrites the configured `sourceKey` in the app property list for the new path.
+
+Both commands verify the source inventory and output files. They refuse changed inputs or occupied destinations. Run `build` after an edit. Measure export, relink and restore separately. Only the export compiles source.
+
 ### Split a cold build between two Macs
 
 Use two trusted machines with the same toolchain, Rapid version, checkout and offline packages at identical absolute paths. Each needs its own private output directory. With `bin/rapid` on both paths, run this from the receiving machine.

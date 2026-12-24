@@ -64,6 +64,90 @@ class ProjectTests(unittest.TestCase):
         self.assertTrue(json.loads((state / "events.json").read_bytes()))
         self.assertEqual(files(Path(report["product"])), files(Path(control["product"])))
 
+    def test_saved_builds_match_and_reject_wrong_inputs(self):
+        config = self.project / "rapid.json"
+        settings = json.loads(config.read_bytes())
+        settings.update(canonicalSources=True, sourceEnvironment="COUNTER_ROOT")
+        config.write_text(json.dumps(settings))
+        mirror = self.work / "mirror"
+        (mirror / "checkouts").mkdir(parents=True)
+        library = mirror / "artifacts/Lib/Lib.xcframework/Lib"
+        library.parent.mkdir(parents=True)
+        library.write_bytes(b"original")
+        report = self.build(flags=["--export-modules", "--export-product", "--packages", str(mirror)])
+        self.assertTrue(report["cold"])
+        reference = files(Path(report["product"]))
+        relocated = self.work / "copy with spaces"
+        shutil.copytree(self.project, relocated)
+        kits = {k: Path(report[k + "_kit"]) for k in ("relink", "restore")}
+        self.assertFalse(list(kits["relink"].rglob("Counter.app/Counter")))
+        self.assertTrue(list(kits["relink"].rglob("*.o")))
+
+        def attempt(method, folder, *, fail=False, occupied=False, overrides=None):
+            data = self.work / folder
+            command = [ROOT / "bin/rapid", method, kits[method], "-project", "Counter.xcodeproj",
+                       "-derivedDataPath", data, "--config=rapid.json", "--packages", mirror, "--json"]
+            env = dict(self.env, **(overrides or {}))
+            result = subprocess.run(command, cwd=relocated, env=env, capture_output=True, text=True)
+            self.assertFalse(list((data / "Rapid.noindex").glob("reuse-*")))
+            if fail:
+                self.assertNotEqual(result.returncode, 0, result.stdout)
+                apps = list(data.rglob("*.app"))
+                if occupied:
+                    self.assertEqual(len(apps), 1)
+                    self.assertEqual(files(apps[0]), reference)
+                else:
+                    self.assertFalse(apps)
+                return result.stderr
+            self.assertEqual(result.returncode, 0, result.stderr)
+            receipt = json.loads(result.stdout)
+            self.assertFalse(receipt["cold"])
+            self.assertEqual(receipt["key"], report["key"])
+            self.assertEqual(receipt["compiled_units"], [])
+            self.assertEqual(receipt["relinked"], ["Counter"] if method == "relink" else [])
+            self.assertEqual(files(Path(receipt["product"])), reference)
+
+        for method in kits:
+            attempt(method, method)
+            attempt(method, method, fail=True, occupied=True)
+        attempt("restore", "retry", fail=True, overrides={"XCODE_XCCONFIG_FILE": "unrecorded"})
+        stamp = library.stat()
+        library.write_bytes(b"modified")
+        os.utime(library, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+        for method in kits:
+            attempt(method, "retry", fail=True)
+        library.write_bytes(b"original")
+        new_config = relocated / config.name
+        new_config.write_bytes(config.read_bytes() + b" ")
+        attempt("restore", "retry", fail=True)
+        new_config.write_bytes(config.read_bytes())
+        title = relocated / self.title.relative_to(self.project)
+        previous = title.read_bytes()
+        title.write_bytes(previous + b"\n")
+        for method in kits:
+            self.assertIn("Source inputs changed", attempt(method, "retry", fail=True))
+        title.write_bytes(previous)
+        added = title.with_name("Extra.swift")
+        added.write_text("struct Extra {}")
+        attempt("restore", "retry", fail=True)
+        added.unlink()
+        obj = next(kits["relink"].rglob("*.o"))
+        original = self.work / "object.saved"
+        obj.rename(original)
+        obj.symlink_to(original)
+        attempt("relink", "retry", fail=True)
+        obj.unlink()
+        original.rename(obj)
+        obj.write_bytes(b"\0" * obj.stat().st_size)
+        self.assertIn("Object or resource inputs changed", attempt("relink", "retry", fail=True))
+        attempt("restore", "retry")
+        image = next(kits["restore"].rglob("Counter.app/Counter"))
+        image.write_bytes(b"\0" * image.stat().st_size)
+        self.assertIn("output differs", attempt("restore", "broken", fail=True))
+        receipt = kits["restore"] / "recipe.json"
+        receipt.write_bytes(receipt.read_bytes() + b"\n")
+        self.assertIn("receipt changed", attempt("restore", "broken", fail=True))
+
     def test_split_build_matches_and_rejects_changed_sources(self):
         expected = self.build(cold=True, configured=False)
         cmd = [ROOT / "bin/rapid", "build", "--cold", "-project", "Counter.xcodeproj",

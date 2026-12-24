@@ -6,7 +6,6 @@ import os
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from pathlib import Path
-import subprocess
 import tempfile
 import time
 
@@ -20,15 +19,6 @@ from prefetch import prefetch
 from publish import publish
 from store import exclusive
 from workspace import local_cache, transaction
-
-
-def check_profile():
-    try:
-        subprocess.run(["/usr/bin/false"])
-    except PermissionError:
-        subprocess.run(["/usr/bin/true"], check=True)
-        return
-    raise ValueError("The build service exclusion profile is inactive")
 
 
 def select(args, version):

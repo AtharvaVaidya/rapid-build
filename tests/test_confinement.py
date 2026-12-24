@@ -27,7 +27,7 @@ if sys.argv[2] == 'direct':
     from isolate import apply_profile
     if not apply_profile(sys.argv[3]):
         sys.exit(77)
-from native import check_profile
+from isolate import check_profile
 check_profile()
 state = Path(sys.argv[4])
 (state / 'ok').write_bytes(b'ok')
@@ -38,7 +38,7 @@ except PermissionError:
 else:
     sys.exit(1)
 subprocess.run([sys.executable, '-ISB', '-c',
-    "import sys; sys.path.insert(0, sys.argv[1]); from native import check_profile; check_profile()",
+    "import sys; sys.path.insert(0, sys.argv[1]); from isolate import check_profile; check_profile()",
     sys.argv[1]], check=True)
 """
             for mode in ("external", "direct"):

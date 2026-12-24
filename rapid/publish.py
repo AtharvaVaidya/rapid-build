@@ -19,7 +19,7 @@ def exchange(a, b):
         raise OSError(error, os.strerror(error))
 
 
-def publish(data, source, folder, key, cleanup=None):
+def publish(data, source, folder, key, cleanup=None, *, validate=None):
     dest = data / "Build/Products" / folder / source.name
     if dest.resolve() != dest:
         raise ValueError("Refusing to write through a symlink in Build/Products")
@@ -35,8 +35,13 @@ def publish(data, source, folder, key, cleanup=None):
         previous = (pool.submit(contents, dest, chunked=prior.get("chunked", False))
                     if prior is not None else None)
         staged = Path(tmp) / source.name
-        clone(source, staged)
-        seal = digest(packed(contents(staged)))
+        if validate is None:
+            clone(source, staged)
+            observed_files = contents(staged)
+        else:
+            source.rename(staged)
+            observed_files = validate(staged)
+        seal = digest(packed(observed_files))
         current = {"key": key, "digest": seal, "chunked": True}
         # Cloning and verification may overlap disposal. Commit only on success.
         if cleanup is not None:

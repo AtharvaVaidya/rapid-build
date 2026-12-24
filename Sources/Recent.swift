@@ -19,6 +19,12 @@ private struct FileStamp: Decodable {
     let digest: String?
     let chunks: Chunks?
 
+    init(mode: UInt16, digest: String) {
+        self.mode = mode
+        self.digest = digest
+        chunks = nil
+    }
+
     init(from decoder: Decoder) throws {
         var parts = try decoder.unkeyedContainer()
         mode = try parts.decode(UInt16.self)
@@ -295,6 +301,108 @@ private func verifyDirectories() throws {
     try verifyContents(pending)
 }
 
+private func sourceStamp(_ root: String, _ roots: [String], _ latest: inout timespec) throws -> Data? {
+    var result = Data()
+    for relative in roots {
+        let path = root + "/" + relative
+        guard try resolved(path) == path else { throw Miss() }
+        var bytes = [UInt8](repeating: 0, count: 32)
+        guard source_generation(path, &bytes, &latest) == 1 else { return nil }
+        result.append(contentsOf: bytes)
+    }
+    return result
+}
+
+private func verifyDriver(_ driver: String, _ files: [String: String]) throws {
+    let base = (driver as NSString).deletingLastPathComponent + "/Sources"
+    for (dir, extensions) in [(driver, ["py"]), (base, ["swift", "h", "c"])] {
+        for file in try fs.contentsOfDirectory(atPath: dir) where extensions.contains((file as NSString).pathExtension) {
+            guard files[dir + "/" + file] != nil else { throw Miss() }
+        }
+    }
+    try verifyFiles(files)
+}
+
+/// Match both the compilation inputs and a staged app before publication.
+/// The driver has already parsed the receipt and, if requested, rebound the
+/// single checkout path in the property list using the normal build writer.
+private struct Export: Decodable {
+    struct Compiler: Decodable {
+        let developer: String
+        let tools: [String: [Int64]]
+    }
+    let tools: Compiler
+    let roots: [String]
+    let driver, pinned, inputs: [String: String]
+    let packages, mirror, generation, config: String?
+    let expected: [String: FileStamp]
+    let files: [String: FileStamp]?
+}
+
+private func verifyExport(_ args: [String]) throws {
+    guard args.count == 8 else { throw Miss() }
+    let driver = args[2], kit = args[3], root = args[4], config = args[5], app = args[6], info = args[7]
+    let path = kit + "/recipe.json"
+    let data = try Data(contentsOf: URL(fileURLWithPath: path))
+    guard checksum(data) == (kit as NSString).lastPathComponent else { throw Miss() }
+    let p = try JSONDecoder().decode(Export.self, from: data)
+    var developer = try selectedDeveloper()
+    if developer.hasSuffix(".app") { developer += "/Contents/Developer" }
+    let env = ProcessInfo.processInfo.environment
+    guard p.tools.developer == developer, env["TOOLCHAINS", default: ""].isEmpty,
+          env["XCODE_XCCONFIG_FILE", default: ""].isEmpty else { throw Miss() }
+
+    func checkInputs() throws {
+        try verifyTools(p.tools.tools)
+        try verifyDriver(driver, p.driver)
+        try verifyFiles(p.pinned)
+        if let expected = p.config {
+            guard try digest(config) == expected else { throw Miss() }
+        } else if !config.isEmpty { throw Miss() }
+        if let mirror = p.packages {
+            if p.generation == nil || mirrorGeneration(mirror) != p.generation {
+                guard try mirrorFingerprint(mirror) == p.mirror else { throw Miss() }
+            }
+        } else if p.mirror != nil || p.generation != nil { throw Miss() }
+    }
+
+    try checkInputs()
+    var latest = timespec()
+    let before = try sourceStamp(root, p.roots, &latest)
+    let expected: [String: FileStamp]
+    if app.isEmpty {
+        guard let files = p.files else { throw Miss() }
+        expected = files
+    } else {
+        var files = p.expected
+        guard let stamp = files["Info.plist"] else { throw Miss() }
+        files["Info.plist"] = FileStamp(mode: stamp.mode, digest: info)
+        expected = files
+    }
+    try verifyAll(2) { task in
+        if task == 0 {
+            do { try verifyTree(root, roots: p.roots, input: p.inputs) }
+            catch {
+                fputs("Source inputs changed. Build from source.\n", stderr)
+                throw error
+            }
+        } else {
+            let folder = app.isEmpty ? kit + "/payload" : app
+            do { try verifyTree(folder, roots: [""], bundle: expected) }
+            catch {
+                fputs(app.isEmpty ? "Object or resource inputs changed.\n" : "Saved build output differs.\n", stderr)
+                throw error
+            }
+        }
+    }
+    try checkInputs()
+    if let before {
+        guard try sourceStamp(root, p.roots, &latest) == before else { throw Miss() }
+    } else {
+        try verifyTree(root, roots: p.roots, input: p.inputs)
+    }
+}
+
 private func verify(_ args: [String], driver: String) throws -> Report {
     func value(_ keys: String...) throws -> String? {
         for i in args.indices.reversed() {
@@ -350,20 +458,8 @@ private func verify(_ args: [String], driver: String) throws -> Report {
 
     // This stamp lives only for one invocation. It brackets the full byte checks
     // on both the sources and products. Unsupported filesystems use two reads.
-    @Sendable func sourceStamp(_ latest: inout timespec) throws -> Data? {
-        var result = Data()
-        for relative in p.roots {
-            let path = root + "/" + relative
-            guard try resolved(path) == path else { throw Miss() }
-            var bytes = [UInt8](repeating: 0, count: 32)
-            guard source_generation(path, &bytes, &latest) == 1 else { return nil }
-            result.append(contentsOf: bytes)
-        }
-        return result
-    }
-
     var latest = timespec()
-    let before = try sourceStamp(&latest)
+    let before = try sourceStamp(root, p.roots, &latest)
     // A more recent file makes an edit likely. Check source bytes first so a
     // miss can start planning without reading two app bundles. Timestamps can
     // change even for identical content, so they never decide a hit or a miss.
@@ -375,9 +471,7 @@ private func verify(_ args: [String], driver: String) throws -> Report {
 
     @Sendable func checkMetadata() throws {
         try verifyTools(p.tools)
-        let sources = try fs.contentsOfDirectory(atPath: driver).filter { $0.hasSuffix(".py") }
-        guard sources.allSatisfy({ p.driver[driver + "/" + $0] != nil }) else { throw Miss() }
-        try verifyFiles(p.driver)
+        try verifyDriver(driver, p.driver)
         try verifyFiles(p.pinned)
         if before == nil { try verifyTree(root, roots: p.roots, input: p.files) }
     }
@@ -401,7 +495,7 @@ private func verify(_ args: [String], driver: String) throws -> Report {
     }
     let final = inputs + [{
         var last = timespec()
-        if let before, try sourceStamp(&last) != before { throw Miss() }
+        if let before, try sourceStamp(root, p.roots, &last) != before { throw Miss() }
     }]
     try verifyAll(final.count) { try final[$0]() }
     return p.report
@@ -411,6 +505,10 @@ private func verify(_ args: [String], driver: String) throws -> Report {
 private struct Recent {
     static func main() {
         do {
+            if CommandLine.arguments.dropFirst().first == "--verify-export" {
+                try verifyExport(CommandLine.arguments)
+                return
+            }
             if CommandLine.arguments.count >= 4 && CommandLine.arguments[1] == "--input-digests" {
                 let roots = Array(CommandLine.arguments.dropFirst(3))
                 FileHandle.standardOutput.write(try sourceDigests(CommandLine.arguments[2], roots: roots))

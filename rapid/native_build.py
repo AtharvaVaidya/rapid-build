@@ -104,6 +104,9 @@ def assemble(tool, graph, args, products):
         evidence = dict(link_digest=executable_stamp(build.app, compiler, expected),
                         primary_modules=sorted(compiler.primary_modules))
     result = build.units.publish(compiler)
+    if getattr(args, "export_modules", False) or getattr(args, "export_product", False):
+        from reuse import export
+        result.update(export(compiler, products))
     remember(compiler)
     result["early_links"] = sorted(compiler.used_early)
     if pair:

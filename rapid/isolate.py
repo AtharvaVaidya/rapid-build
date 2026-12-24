@@ -33,6 +33,15 @@ def apply_profile(policy):
     return True
 
 
+def check_profile():
+    try:
+        subprocess.run(["/usr/bin/false"])
+    except PermissionError:
+        subprocess.run(["/usr/bin/true"], check=True)
+        return
+    raise ValueError("The build service exclusion profile is inactive")
+
+
 def enter(data, start):
     data.mkdir(parents=True, exist_ok=True, mode=0o700)
     meta = data.stat()
