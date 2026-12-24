@@ -172,6 +172,21 @@ class Products:
         return dict(product=str(entry / self.store.app), key=self.key, cache=method, target=self.target,
                     source_count=receipt["source_count"], entries=receipt["entries"])
 
+    def reference(self, images, destination):
+        """Recover a verified local app with identical inputs apart from the image bytes."""
+        key = identity({**self.files, **images}, self.target, self.compiler)
+        folder = self.store.products / key
+        bundle = folder / self.store.app
+        if folder.is_symlink() or bundle.is_symlink():
+            raise ValueError("Invalid reference app")
+        if not folder.exists():
+            return None
+        clone(bundle, destination)
+        receipt = validate(folder, key, self.target, destination)
+        if receipt["checkout"] == str(ROOT):
+            return receipt["source_count"]
+        return None
+
     @staticmethod
     def inspect(product):
         rebase(product)

@@ -83,6 +83,8 @@ def assemble(tool, graph, args, products):
     build = Assembly(tool, graph, args)
     with ThreadPoolExecutor(6) as pool:
         build.units = Units(build, products, pool)
+        if result := build.units.catalog.product():
+            return result
         compiler = Compiler(build)
         imports = pool.submit(build.units.prepare_imports, compiler)
         modules = pool.submit(build.units.prepare_modules)

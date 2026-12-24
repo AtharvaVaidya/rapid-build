@@ -68,6 +68,35 @@ class CatalogTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "pointer"):
                 Catalog(self.units, None)
 
+    def test_reference_must_have_the_original_archive_in_every_consumer(self):
+        package = Path("Kit_Icons.bundle/Assets.car")
+        original = self.root / "base/products" / package
+        original.parent.mkdir(parents=True)
+        original.write_bytes(b"baseline")
+        app = self.root / "Test.app"
+        plugin = Path("PlugIns/Widget.appex")
+        self.graph.project.entries["Widget"] = Record(path=plugin)
+        self.graph.entry["Widget"] = ["Icons"]
+        c = Catalog.__new__(Catalog)
+        c.base, c.units, c.module = (self.root / "base", {}), self.units, "Icons"
+        c.archive = self.root / "updated"
+        c.archive.write_bytes(b"replacement")
+        for path in (app / package, app / plugin / package):
+            path.parent.mkdir(parents=True)
+            path.write_bytes(b"baseline")
+        (app / plugin / package).write_bytes(b"unrelated")
+        with self.assertRaisesRegex(ValueError, "Unexpected catalog"):
+            c.install(app)
+        for path in (app / package, app / plugin / package):
+            path.write_bytes(b"baseline")
+        c.install(app)
+        self.assertEqual((app / package).read_bytes(), b"replacement")
+        self.assertEqual((app / plugin / package).read_bytes(), b"replacement")
+        self.assertEqual(original.read_bytes(), b"baseline")
+        self.graph.entry = {"App": [], "Widget": []}
+        with self.assertRaisesRegex(ValueError, "No catalog consumers"):
+            c.install(app)
+
     def test_declines_changed_generated_code_and_other_resources(self):
         symbols = "GeneratedAssetSymbols.swift"
         old = self.root / "before"

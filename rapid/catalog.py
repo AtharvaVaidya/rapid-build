@@ -98,6 +98,7 @@ class Catalog:
         self.new = None
         self.record = None
         self.module = None
+        self.reference_count = None
         catalog = CONFIG.get("resourceOnlyCatalog")
         if catalog is None:
             return
@@ -135,6 +136,15 @@ class Catalog:
         original, info = base
         # Bind the archive to both templates, including the current image bytes.
         self.key = digest(packed([inputs[0], units.asset_key, node.name]))
+        # Check a private copy while the full catalog compiles. Only ordinary
+        # local builds can reuse an app without materializing every object.
+        args = units.args
+        reference = None
+        if not (args.shared or args.export_modules or args.export_product or getattr(args, "expect_links", None)
+                or CONFIG.get("primaryModules")):
+            self.reference = build.root / "previous" / build.app.name
+            self.reference.parent.mkdir()
+            reference = units.pool.submit(units.products.reference, prior, self.reference)
         hit = units.candidate(self.key, "catalogs")
         if hit:
             if set(hit[1]["files"]) != {"Assets.car"}:
@@ -143,26 +153,52 @@ class Catalog:
         else:
             archive = refresh(build, node, original, info["extras"][node.name])
             if archive is None:
+                if reference:
+                    reference.result()
                 return
             self.new = archive
+        if reference:
+            self.reference_count = reference.result()
         self.module, self.archive, self.base = node.name, archive, base
         # Only the code and template keys use the baseline. The final product key
         # still contains every image byte as well as all current source hashes.
         units.asset_key, units.common, units.keys, units.direct = inputs
 
-    def install(self):
+    def product(self):
+        if self.reference_count is None:
+            return None
+        units = self.units
+        build = units.build
+        self.reference.rename(build.app)
+        self.install(build.app)
+        units.products.unchanged()
+        self.save()
+        entries = sorted(build.graph.entry)
+        count = len(entries) + sum(t.language in ("swift", "clang") for t in build.graph.targets.values())
+        return dict(product=str(build.app), source_count=self.reference_count, reused_product=True,
+                    updated_catalog=self.module, compiled_units=[], reused=count,
+                    reused_links=entries, relinked=[], early_links=[], imports={"used": False},
+                    asset_hit=True, incremental={}, constant_files={}, unchanged_imports=[], unit_lookup=0, unit_save=0)
+
+    def install(self, product=None):
         if not self.base:
             return
         build = self.units.build
         leaf = Path(build.graph.targets[self.module].bundle + ".bundle") / "Assets.car"
-        destinations = [build.products / leaf]
-        destinations.extend(build.template / entry.path / leaf
+        root = product or build.inputs
+        destinations = [] if product else [build.products / leaf]
+        destinations.extend((product or build.template) / entry.path / leaf
                             for name, entry in build.graph.project.entries.items()
                             if self.module in build.graph.entry[name])
+        if product and not destinations:
+            raise ValueError("No catalog consumers in reference app")
+        before = (self.base[0] / "products" / leaf).read_bytes() if product else None
         for dest in destinations:
-            if (dest.resolve() != dest or build.inputs not in dest.parents
+            if (dest.resolve() != dest or root not in dest.parents
                     or not dest.is_file() or dest.stat().st_nlink != 1):
                 raise ValueError("Missing or invalid catalog destination")
+            if before is not None and dest.read_bytes() != before:
+                raise ValueError("Unexpected catalog in reference app")
             shutil.copyfile(self.archive, dest)
 
     def save(self):
