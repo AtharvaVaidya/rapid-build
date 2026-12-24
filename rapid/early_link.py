@@ -1,7 +1,7 @@
 """Overlap linking with a changed Swift module's interface check.
 
-The previous build predicts only the locations of client objects. Regular
-dependency checks still select every input. A prediction can never add a hit.
+The previous build predicts locations of client objects and can suggest
+an edited object. Regular dependency checks still select every input.
 """
 from __future__ import annotations
 
@@ -11,6 +11,7 @@ import re
 import subprocess
 import time
 
+import object_link
 from inputs import atomic_json, read_json
 from project import CONFIG
 from store import verify_trees
@@ -28,7 +29,10 @@ def remember(compiler):
     if enabled(compiler.build):
         units = compiler.build.units
         keys = {k: units.restored.get(k, units.keys[k]) for k in compiler.objects}
-        atomic_json(units.local / "link-inputs.json", {"direct": units.direct, "keys": keys})
+        versions = {k: object_link.source_keys(compiler, k)
+                    for k in object_link.selected() if k in compiler.objects}
+        atomic_json(units.local / "link-inputs.json",
+                    {"direct": units.direct, "keys": keys, "versions": versions})
 
 
 def previous(units):
@@ -72,8 +76,21 @@ def attach(compiler, jobs, incremental):
     pending = {k: record["keys"].get(k) for k in clients - units.hits}
     prepared = {}
     jobs["clients", module] = Job((), partial(prepare, units, plan, pending, prepared))
+    predict = module in object_link.selected() and module not in compiler.constants
+    if predict:
+        versions = object_link.source_keys(compiler, module)
+        snapshot = [(Path(p), output.name, sha)
+                    for (p, output), sha in zip(compiler.objects[module].items(), versions)]
+        proposed = {}
+        jobs["suggest", module] = Job((), partial(object_link.predict, compiler, module, record,
+                                                 snapshot, proposed))
     for name, spec in targets.items():
-        jobs["prelink", name] = Job(tuple(dependencies), partial(attempt, compiler, name, module, spec, prepared))
+        requires = tuple(dependencies)
+        if predict:
+            jobs["proposal", name] = Job((("clients", module), ("suggest", module)),
+                                         partial(attempt, compiler, name, module, spec, prepared, proposed))
+            requires += (("proposal", name),)
+        jobs["prelink", name] = Job(requires, partial(attempt, compiler, name, module, spec, prepared))
 
 
 def prepare(units, plan, pending, prepared):
@@ -103,19 +120,27 @@ def prepare(units, plan, pending, prepared):
         return
 
 
-def attempt(compiler, name, module, spec, prepared):
+def attempt(compiler, name, module, spec, prepared, proposed=None):
     from native_compile import link_command
     units = compiler.build.units
-    if not prepared or module in units.exports or module not in units.driver_jobs:
+    if not prepared or name in compiler.early:
         return
-    # The edited objects, including the separate literal job, are now final.
     paths = dict(prepared)
-    paths[module] = tuple(compiler.objects[module].values())
+    if proposed is not None:
+        if module not in proposed:
+            return
+        paths[module] = proposed[module]
+        suffix = ".proposal"
+    else:
+        if module in units.exports or module not in units.driver_jobs:
+            return
+        paths[module] = tuple(compiler.objects[module].values())
+        suffix = ".early"
     ordered = [str(p) for k in spec["units"] for p in paths[k]]
     if any("\n" in path or "\r" in path for path in ordered):
         return
     try:
-        stage = compiler.root / (name + ".early")
+        stage = compiler.root / (name + suffix)
         stage.mkdir()
         listing, output = stage / "objects.list", stage / Path(spec["binary"]).name
         listing.write_text("\n".join(ordered) + "\n")
@@ -123,11 +148,11 @@ def attempt(compiler, name, module, spec, prepared):
         args = link_command(tool, spec, compiler.products, listing, output)
         start = time.monotonic()
         result = subprocess.run(args, stdin=subprocess.DEVNULL, capture_output=True)
-        tool.events.append(dict(job=name + ".early", start=start - tool.start,
+        tool.events.append(dict(job=name + suffix, start=start - tool.start,
                                 seconds=time.monotonic() - start, exit=result.returncode))
         # A warning or failure must be reproduced with the actual inputs.
         if not (result.returncode or result.stderr or result.stdout):
-            compiler.early[name] = module, spec, paths, output
+            compiler.early[name] = module, spec, paths, output, proposed is not None
     except OSError:
         return
 
@@ -135,13 +160,17 @@ def attempt(compiler, name, module, spec, prepared):
 def accept(compiler, name, spec):
     if name not in compiler.early or compiler.package_outputs:
         return False
-    module, predicted, paths, output = compiler.early[name]
+    module, predicted, paths, output, proposed = compiler.early[name]
     if predicted != spec or output.is_symlink() or not output.is_file() or output.stat().st_nlink != 1:
         return False
     for k in spec["units"]:
         if k != module and k not in compiler.build.units.hits:
             return False
-        if paths[k] != tuple(compiler.objects[k].values()):
+        actual = tuple(compiler.objects[k].values())
+        if k == module and proposed:
+            if k not in compiler.build.units.driver_jobs or not object_link.matches(paths[k], actual):
+                return False
+        elif paths[k] != actual:
             return False
     output.chmod(0o755)
     output.rename(compiler.build.app / spec["binary"])

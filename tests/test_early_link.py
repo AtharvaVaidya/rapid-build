@@ -125,6 +125,53 @@ class LinkTests(unittest.TestCase):
         self.predict()
         self.assertFalse(self.compiler.tool.events)
 
+    def propose(self, guess=b"aaaa"):
+        self.compiler.constants = {}
+        self.units.products = Data(files={})
+        path = self.compiler.root / "suggestion.o"
+        path.write_bytes(guess)
+
+        def supply(compiler, module, record, snapshot, proposed):
+            proposed[module] = (path,)
+
+        def invoke(args, **options):
+            listing, image = args
+            self.assertIn(str(path), listing.read_text().splitlines())
+            image.write_bytes(b"linked")
+            return subprocess.CompletedProcess(args, 0, b"", b"")
+
+        with patch.dict(CONFIG, incremental=["Lib"], predictObjects=["Lib"]), \
+                patch("object_link.predict", side_effect=supply):
+            jobs = self.jobs()
+            self.assertIn(("proposal", "App"), jobs["prelink", "App"].requires)
+            jobs["clients", "Lib"].perform()
+            jobs["suggest", "Lib"].perform()
+        with patch("native_compile.link_command", side_effect=lambda *args: args[-2:]), \
+                patch("early_link.subprocess.run", side_effect=invoke):
+            jobs["proposal", "App"].perform()
+            jobs["prelink", "App"].perform()
+        self.assertIn("App", self.compiler.early)
+        self.resolve()
+        return self.compiler.root / "new.o"
+
+    def test_mismatch_drops_entire_proposal(self):
+        path = self.propose()
+        self.assertFalse(accept(self.compiler, "App", self.spec))
+        path.write_bytes(b"aaab")
+        self.assertFalse(accept(self.compiler, "App", self.spec))
+        self.assertFalse(list(self.build.app.iterdir()))
+        path.write_bytes(b"aaaa")
+        self.units.driver_jobs.clear()
+        self.assertFalse(accept(self.compiler, "App", self.spec))
+        self.units.driver_jobs["Lib"] = ()
+        self.assertTrue(accept(self.compiler, "App", self.spec))
+
+    def test_correct_object_does_not_authorize_different_clients(self):
+        self.propose().write_bytes(b"aaaa")
+        self.units.hits.remove("App")
+        self.assertFalse(accept(self.compiler, "App", self.spec))
+        self.assertFalse(list(self.build.app.iterdir()))
+
     def test_ineligible_modes(self):
         for obj, field, value in ((self.build.tool, "release", True), (self.build.tool, "destination", "device"),
                                   (self.build.args, "shared", self.compiler.root), (self.build.args, "cold", True),

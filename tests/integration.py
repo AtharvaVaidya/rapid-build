@@ -305,6 +305,43 @@ class ProjectTests(unittest.TestCase):
         self.assertEqual(changed["early_links"], [])
         self.assert_matches_clean(changed)
 
+    def test_proposed_object_requires_confirmed_compiler_bytes(self):
+        config = self.project / "rapid.json"
+        settings = json.loads(config.read_bytes())
+        settings.update(earlyLink=True, earlyPrimary=True, predictObjects=["Components"])
+        config.write_text(json.dumps(settings))
+        first = 'func title() -> String { "Headline for this view" }\n'
+        self.title.write_text(first)
+        self.assertEqual(self.build()["early_links"], [])
+        self.title.write_text(first.replace("Headline", "Title"))
+        edited = self.build()
+        self.assertEqual(edited["incremental"]["Components"]["compiled"], 1)
+        events = json.loads((self.data / "Rapid.noindex/events.json").read_bytes())
+        self.assertIn("Counter.proposal", [e["job"] for e in events])
+        self.assertIn("Counter", edited["early_links"])
+        self.assert_matches_clean(edited)
+
+        # A literal edit can also change a source-location expression on the
+        # same line. A link built from the literal change alone is incorrect.
+        line = first.rstrip() + "; func marker() -> Int { #column }\n"
+        self.title.write_text(line)
+        self.build()
+        self.title.write_text(line.replace("Headline", "Title"))
+        changed = self.build()
+        events = json.loads((self.data / "Rapid.noindex/events.json").read_bytes())
+        self.assertIn("Counter.proposal", [e["job"] for e in events])
+        self.assertIn("Counter.link", [e["job"] for e in events])
+        self.assertNotIn("Counter", changed["early_links"])
+        self.assert_matches_clean(changed)
+
+        baseline = files(Path(changed["product"]))
+        self.title.write_text('func title() -> String { "Broken" \n')
+        self.build(expect_failure=True)
+        self.assertEqual(files(Path(changed["product"])), baseline)
+        self.title.write_text('func title() -> String { String(84) }\n')
+        normal = self.build()
+        self.assert_matches_clean(normal)
+
     def test_early_primary_keeps_dependency_scheduling_and_recovers(self):
         config = self.project / "rapid.json"
         settings = json.loads(config.read_bytes())
