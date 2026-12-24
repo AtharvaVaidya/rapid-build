@@ -2,6 +2,7 @@
 from pathlib import Path
 import os
 import random
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -42,6 +43,26 @@ class PredictionTests(unittest.TestCase):
             for text in (b'"Old" .value1', b'"New" .value2', b'"" .value1',
                          b'"\xff" .value1', b'"New" .value1 ', b' .value2'):
                 self.assertIsNone(suggest(text, lookup, b""))
+
+    def test_unique_integer_matches_a_real_compiler_object(self):
+        with tempfile.TemporaryDirectory() as folder:
+            source = Path(folder) / "Swatch.swift"
+            output = source.with_suffix(".o")
+
+            def build(literal):
+                source.write_text(f"public func shade() -> UInt32 {{ 0x{literal} }}\n")
+                subprocess.run(["xcrun", "swiftc", "-parse-as-library", "-emit-object", "-Xfrontend",
+                                "-disable-incremental-llvm-codegen", "-module-name", "Swatch", source,
+                                "-o", output], check=True)
+                return source.read_bytes(), output.read_bytes()
+
+            old, data = build("AE15429F")
+            current, actual = build("AE18529F")
+            proposed = suggest(current, digest(old), data)
+            self.assertNotEqual(actual, data)
+            self.assertEqual(proposed, actual)
+            self.assertIsNone(suggest(current + b" ", digest(old), data))
+            self.assertIsNone(suggest(old, digest(old), data))
 
     def test_compare_entire_ordered_sequence(self):
         with tempfile.TemporaryDirectory() as name:

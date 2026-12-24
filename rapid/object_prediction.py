@@ -243,6 +243,30 @@ class MachObject:
         require(updated)
         return self.replace_section(index, after, 4 if max_length > 15 else 0)
 
+    def integer_sites(self):
+        """Index unique arm64 MOVZ/MOVK pairs writing one 32-bit register."""
+        code, = [s for s in self.sections.values() if s.name == b"__text"]
+        require(code.offset and code.size % 4 == 0)
+        words = memoryview(self.data)[code.offset:code.offset + code.size].cast("I")
+        sites = {}
+        for i in range(len(words) - 1):
+            low, high = words[i], words[i + 1]
+            # The lower half must be initialized before replacing the upper half.
+            if (low & 0xFFE00000 == 0x52800000 and high & 0xFFE00000 == 0x72A00000
+                    and low & 31 == high & 31 and low & 31 != 31):
+                value = (low >> 5 & 0xFFFF) | (high >> 5 & 0xFFFF) << 16
+                sites[value] = None if value in sites else code.offset + 4 * i
+                require(len(sites) <= 2048)
+        return sites
+
+    def integer(self, offset, value):
+        for i in (0, 1):
+            pos = offset + 4 * i
+            word, = self.get("I", pos)
+            half = (value >> (16 * i)) & 0xFFFF
+            self.put("I", pos, (word & ~0x1FFFE0) | half << 5)
+        return bytes(self.data)
+
     def hints(self):
         strings, members = set(), set()
         for i, s in enumerate(self.symbols):
@@ -257,12 +281,42 @@ class MachObject:
         return sorted(strings), sorted(members)
 
 
+def integer_hint(obj, source, prior_digest):
+    """Try small edits to a single 8-digit hex literal, such as a color."""
+    sites = obj.integer_sites()
+    budget = 32 << 20
+    comparisons = 65536
+    for match in re.finditer(rb"\b0x([A-Fa-f0-9]{8})\b", source):
+        value = int(match[1], 16)
+        start, end = match.span(1)
+        for old, offset in sites.items():
+            comparisons -= 1
+            if comparisons < 0:
+                return None
+            if offset is None or old == value:
+                continue
+            if sum(bool((old ^ value) >> bit & 255) for bit in (0, 8, 16, 24)) > 2:
+                continue
+            for spelling in ("%08X", "%08x"):
+                budget -= len(source)
+                if budget < 0:
+                    return None
+                token = (spelling % old).encode()
+                if digest(source[:start] + token + source[end:]) == prior_digest:
+                    return obj.integer(offset, value)
+    return None
+
+
 def suggest(current, prior_digest, data):
     """Recover a possible previous token without saving a copy of the source."""
     if not 0 < len(current) <= MAX_SOURCE:
         return None
     try:
         obj = MachObject(data)
+        if b"0x" in current:
+            result = integer_hint(obj, current, prior_digest)
+            if result is not None:
+                return result
         strings, members = obj.hints()
         # Bound the work on generated files or files full of string literals.
         budget = 32 << 20

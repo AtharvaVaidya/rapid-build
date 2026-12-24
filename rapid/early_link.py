@@ -76,7 +76,7 @@ def attach(compiler, jobs, incremental):
     pending = {k: record["keys"].get(k) for k in clients - units.hits}
     prepared = {}
     jobs["clients", module] = Job((), partial(prepare, units, plan, pending, prepared))
-    predict = module in object_link.selected() and module not in compiler.constants
+    predict = module in object_link.selected()
     if predict:
         versions = object_link.source_keys(compiler, module)
         snapshot = [(Path(p), output.name, sha)

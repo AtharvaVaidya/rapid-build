@@ -8,6 +8,7 @@ from graphlib import TopologicalSorter
 from heapq import heappop, heappush
 from pathlib import Path
 
+import interfaces
 from batches import partition, translation_units
 from constants import candidates
 from early_link import attach
@@ -83,6 +84,7 @@ def compile_jobs(compiler):
     graph.update(compiler.graph.entry)
     hits = compiler.build.units.hits
     incremental = incremental_modules(compiler)
+    widths = interfaces.widths(compiler, incremental)
     compiler.constants = candidates(compiler, incremental)
     configured = CONFIG.get("batches", {})
     weights = {}
@@ -182,7 +184,15 @@ def compile_jobs(compiler):
         if name in compiler.modules and name not in hits:
             interface = 24 + cost(compiler.objects[name]) // 60000
         outputs = partial(interface_files, name) if name in compiler.modules and name not in compiler.headers else None
-        result["interface", name] = Job(imports, partial(compiler.interface, name), interface, outputs)
+        if widths.get(name, 1) > 1 and name not in hits:
+            # A stable partition, independent of the job limit and completion order.
+            width = widths[name]
+            groups = tuple(("part", name, i) for i in range(width))
+            for i, key in enumerate(groups):
+                result[key] = Job(imports, partial(interfaces.emit, compiler, name, i, width), interface)
+            result["interface", name] = Job(groups, partial(interfaces.merge, compiler, name), 6, outputs)
+        else:
+            result["interface", name] = Job(imports, partial(compiler.interface, name), interface, outputs)
         if name in hits or name not in compiler.objects:
             continue
         imports_cache = compiler.build.units.imports

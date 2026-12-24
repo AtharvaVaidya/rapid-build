@@ -125,8 +125,9 @@ class LinkTests(unittest.TestCase):
         self.predict()
         self.assertFalse(self.compiler.tool.events)
 
-    def propose(self, guess=b"aaaa"):
-        self.compiler.constants = {}
+    def propose(self, guess=b"aaaa", *, constants=False):
+        if not constants:
+            self.compiler.constants = {}
         self.units.products = Data(files={})
         path = self.compiler.root / "suggestion.o"
         path.write_bytes(guess)
@@ -153,6 +154,16 @@ class LinkTests(unittest.TestCase):
         self.assertIn("App", self.compiler.early)
         self.resolve()
         return self.compiler.root / "new.o"
+
+    def test_constant_initializer_must_match_the_final_linker_input(self):
+        path = self.propose(constants=True)
+        actual = path.parent / "literal" / path.name
+        actual.parent.mkdir()
+        self.compiler.objects["Lib"]["src"] = actual
+        actual.write_bytes(b"bbbb")
+        self.assertFalse(accept(self.compiler, "App", self.spec))
+        actual.write_bytes(b"aaaa")
+        self.assertTrue(accept(self.compiler, "App", self.spec))
 
     def test_mismatch_drops_entire_proposal(self):
         path = self.propose()

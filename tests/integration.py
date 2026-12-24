@@ -531,6 +531,59 @@ class ProjectTests(unittest.TestCase):
         self.assertNotEqual(before["Counter"], files(Path(edited["product"]))["Counter"])
         self.assert_matches_clean(edited)
 
+    def test_partitioned_interface_matches_an_independent_build(self):
+        config = self.project / "rapid.json"
+        settings = json.loads(config.read_bytes())
+        settings.update(incrementalBatches={"Components": 2}, canonicalSources=True,
+                        sourceEnvironment="COUNTER_ROOT")
+        config.write_text(json.dumps(settings))
+        helper = self.folder / "Label.swift"
+        helper.write_text("func label() -> some CustomStringConvertible { 42 }\n")
+        self.title.write_text("func title() -> String { label().description }\n")
+        single = files(Path(self.build(cold=True)["product"]))
+        settings["interfaceParts"] = {"Components": 3}
+        config.write_text(json.dumps(settings))
+        first = self.build()
+        self.assertEqual(single, files(Path(first["product"])))
+        events = json.loads((self.data / "Rapid.noindex/events.json").read_bytes())
+        phases = {e["job"]: e for e in events if e["job"].startswith("Components.")}
+        merged = phases["Components.merge"]["start"]
+        for part in range(3):
+            job = phases[f"Components.part{part}"]
+            self.assertLessEqual(job["start"] + job["seconds"], merged)
+        helper.write_text('func label() -> some CustomStringConvertible { "changed" }\n')
+        edited = self.build()
+        self.assertNotEqual(single["Counter"], files(Path(edited["product"]))["Counter"])
+        self.assert_matches_clean(edited)
+        # An invalid edit cannot replace the prior product or poison the next merge.
+        before = files(Path(edited["product"]))
+        helper.write_text("func label() -> MissingType { 0 }\n")
+        self.build(expect_failure=True)
+        self.assertEqual(before, files(Path(edited["product"])))
+        helper.write_text("func label() -> some CustomStringConvertible { 93 }\n")
+        recovered = self.build()
+        self.assert_matches_clean(recovered)
+        del settings["interfaceParts"]
+        config.write_text(json.dumps(settings))
+        self.assert_matches_clean(recovered)
+
+    def test_partitioned_interface_invalidates_default_argument_clients(self):
+        config = self.project / "rapid.json"
+        settings = json.loads(config.read_bytes())
+        settings["interfaceParts"] = {"Components": 2}
+        config.write_text(json.dumps(settings))
+        option = self.folder / "Size.swift"
+        option.write_text("public func size(_ value: Double = 11) -> Double { value }\n")
+        entry = self.project / "App/Entry.swift"
+        entry.write_text(entry.read_text().replace("CounterView()", "CounterView().padding(size())"))
+        first = self.build()
+        before = files(Path(first["product"]))
+        option.write_text("public func size(_ value: Double = 17) -> Double { value }\n")
+        edited = self.build()
+        self.assertIn("Counter", edited["compiled_units"])
+        self.assertNotEqual(before["Counter"], files(Path(edited["product"]))["Counter"])
+        self.assert_matches_clean(edited)
+
     def test_rebuild_same_batch_on_opaque_changes_and_check_clean_output(self):
         config = self.project / "rapid.json"
         settings = json.loads(config.read_bytes())
