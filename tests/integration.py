@@ -235,6 +235,30 @@ class ProjectTests(unittest.TestCase):
         self.assertEqual(files(product), baseline)
         self.assertFalse(list(local.rglob("cold-*")))
 
+    def test_object_bytes_match_across_fresh_output_directories(self):
+        config = self.project / "rapid.json"
+        settings = json.loads(config.read_bytes())
+        settings["incremental"] = []
+        config.write_text(json.dumps(settings))
+
+        def compile_fresh(name):
+            self.data = self.work / name
+            result = self.build()
+            self.assertEqual(result["reused"], 0)
+            root = self.data / "Rapid.noindex/entries/units/modules"
+            objects = {}
+            for receipt in root.glob("*/receipt.json"):
+                entry = json.loads(receipt.read_bytes())
+                for path in (receipt.parent / "files").glob("*.o"):
+                    key = entry["module"], path.name
+                    self.assertNotIn(key, objects)
+                    objects[key] = hashlib.sha256(path.read_bytes()).hexdigest()
+            self.assertGreaterEqual(sum(k == "Components" for k, _ in objects), 3)
+            self.assertTrue(any(k == "Model" for k, _ in objects))
+            return objects, files(Path(result["product"]))
+
+        self.assertEqual(compile_fresh("first"), compile_fresh("other folder"))
+
     def test_constant_file_reuses_only_unchanged_objects(self):
         config = self.project / "rapid.json"
         doc = json.loads(config.read_bytes())

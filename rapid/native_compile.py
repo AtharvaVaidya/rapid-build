@@ -233,6 +233,9 @@ class Compiler:
             listing = self.root / name / (str(part) + ".list")
             listing.write_text("".join(str(self.objects[name][s]) + "\n" for s in files))
             cmd += ["-output-filelist", listing]
+            if self.tool.destination == "simulator" and not self.tool.release:
+                # Outputs are always new. The incremental hash would embed temporary paths.
+                cmd.append("-disable-incremental-llvm-codegen")
         self.tool.run(f"{name}.{part}", cmd, self.root / name / (str(part) + ".log"))
 
     def c_flags(self, name, ext):
