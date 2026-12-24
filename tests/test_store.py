@@ -82,6 +82,25 @@ class StoreTests(unittest.TestCase):
             publish(self.data, self.bundle, "debug", "third")
         self.assertEqual((dest / "Example").read_bytes(), b"edited outside")
 
+    def test_prepared_receipt_must_match_staged_bytes_and_mode(self):
+        expected = contents(self.bundle)
+        marker = self.data / "Rapid.noindex/debug-Example.app.json"
+        self.program.chmod(0o644)
+        with self.assertRaisesRegex(ValueError, "Prepared app changed"):
+            publish(self.data, self.bundle, "debug", "first", expected=expected)
+        self.assertFalse(marker.exists())
+        self.program.chmod(0o755)
+        dest = publish(self.data, self.bundle, "debug", "first", expected=expected)
+        first = marker.read_bytes()
+        with self.program.open("r+b") as binary:
+            binary.seek(BLOCK + 1)
+            binary.write(b"!")
+        with self.assertRaisesRegex(ValueError, "Prepared app changed"):
+            publish(self.data, self.bundle, "debug", "next", expected=expected)
+        self.assertEqual(first, marker.read_bytes())
+        self.assertEqual(contents(dest), expected)
+        self.assertFalse(list(dest.parent.glob(".publish-*")))
+
     def test_refuse_preexisting_directory_and_symlink(self):
         dest = self.data / "Build/Products/debug/Example.app"
         dest.mkdir(parents=True)

@@ -84,6 +84,7 @@ class Units:
         self.saved_links = {}
         self.driver_jobs = {}
         self.seeds = {}
+        self.retirement = None
         self.pool = pool
         self.unchanged_imports = set()
         self.checked_clients = {}
@@ -346,6 +347,8 @@ class Units:
         # Join every private copy before checking inputs or publishing the first seed.
         seeds = [task.result() for task in self.seeds.values()]
         self.check_inputs()
+        if self.retirement is not None:
+            self.retirement.result()
         pending = sorted(compiler.objects.keys() - self.hits)
         if self.args.cold:
             # This transaction is discarded. Report the work without copying its outputs.
@@ -353,12 +356,19 @@ class Units:
         else:
             with ThreadPoolExecutor(8) as pool:
                 import_task = pool.submit(self.imports.finish) if self.imports else None
+                # The private app contains all final images. Reuse its measurement
+                # only if the independently cloned installation agrees byte for byte.
+                inspect = (self.asset_hit and not self.args.pair and self.build.tool.destination == "simulator"
+                           and not self.args.export_modules and not self.args.export_product)
+                inspection = pool.submit(self.products.inspect, self.build.app) if inspect else None
                 tasks = [] if self.asset_hit else [pool.submit(self.save_assets)]
                 tasks.extend(pool.submit(self.save_module, name, compiler) for name in pending)
                 tasks.extend(pool.submit(self.save_link, name, *link) for name, link in self.linked.items() if link)
                 for task in tasks:
                     task.result()
                 imports = import_task.result() if import_task else {"used": False}
+                if inspection:
+                    self.products.prepared = inspection.result()
             self.catalog.save()
             for seed in seeds:
                 seed.publish()

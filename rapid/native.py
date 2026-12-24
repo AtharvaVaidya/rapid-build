@@ -163,7 +163,8 @@ def build(args):
         if not args.plan and args.pair != "send":
             source = Path(report["product"])
             folder = args.configuration + "-" + PLATFORMS[args.destination].lower()
-            report["product"] = str(publish(args.data, source, folder, report["key"], cleanup))
+            report["product"] = str(publish(args.data, source, folder, report["key"], cleanup,
+                                            expected=args.products.prepared))
             if not args.cold:
                 from recent import write_receipt
                 write_receipt(args, args.products.compiler, args.products.files, report)

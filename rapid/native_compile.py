@@ -373,7 +373,8 @@ class Compiler:
             links = [workers.submit(self.link, n) for n in self.entries]
             # Linkers use objects and framework paths, never the compiler's import cache.
             if self.build.units.imports:
-                self.build.units.imports.retire_clone()
+                units = self.build.units
+                units.retirement = units.pool.submit(units.imports.retire_clone)
             for task in links:
                 task.result()
         return report

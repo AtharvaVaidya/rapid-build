@@ -20,7 +20,7 @@ def exchange(a, b):
         raise OSError(error, os.strerror(error))
 
 
-def publish(data, source, folder, key, cleanup=None, *, validate=None):
+def publish(data, source, folder, key, cleanup=None, *, validate=None, expected=None):
     dest = data / "Build/Products" / folder / source.name
     if dest.resolve() != dest:
         raise ValueError("Refusing to write through a symlink in Build/Products")
@@ -42,6 +42,8 @@ def publish(data, source, folder, key, cleanup=None, *, validate=None):
         else:
             source.rename(staged)
             observed_files = validate(staged)
+        if expected is not None and observed_files != expected:
+            raise ValueError("Prepared app changed before publication")
         current = publication(key, observed_files)
         # Cloning and verification may overlap disposal. Commit only on success.
         if cleanup is not None:

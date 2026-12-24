@@ -95,15 +95,15 @@ def assemble(tool, graph, args, products):
             for tasks in build.tasks.values():
                 for task in tasks:
                     task.result()
-    if args.pair == "send":
-        products.unchanged()
-        return pair
-    expected = getattr(args, "expect_links", None)
-    evidence = {}
-    if compiler.primary_modules or expected is not None:
-        evidence = dict(link_digest=executable_stamp(build.app, compiler, expected),
-                        primary_modules=sorted(compiler.primary_modules))
-    result = build.units.publish(compiler)
+        if args.pair == "send":
+            products.unchanged()
+            return pair
+        expected = getattr(args, "expect_links", None)
+        evidence = {}
+        if compiler.primary_modules or expected is not None:
+            evidence = dict(link_digest=executable_stamp(build.app, compiler, expected),
+                            primary_modules=sorted(compiler.primary_modules))
+        result = build.units.publish(compiler)
     if getattr(args, "export_modules", False) or getattr(args, "export_product", False):
         from reuse import export
         result.update(export(compiler, products))

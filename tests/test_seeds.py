@@ -64,6 +64,22 @@ class SeedTests(unittest.TestCase):
         self.assertEqual(tree(self.target), self.previous)
         self.assertFalse((self.root / "txn-active").exists())
 
+    def test_clone_disposal_failure_cannot_publish_a_seed(self):
+        with self.assertRaisesRegex(OSError, "private cache"), transaction(self.root) as work:
+            seed = Future()
+            seed.set_result(self.prepare(work, b"two"))
+            pending = Future()
+            pending.set_exception(OSError("private cache was busy"))
+            units = Units.__new__(Units)
+            units.seeds = {"Lib": seed}
+            units.retirement = pending
+            units.products = Mock()
+            units.checked_clients = {}
+            units.publish(None)
+        units.products.unchanged.assert_called_once_with()
+        self.assertEqual(tree(self.target), self.previous)
+        self.assertFalse((self.root / "txn-active").exists())
+
     def test_failed_copy_discards_other_pending_seeds(self):
         with self.assertRaisesRegex(OSError, "copy failed"), transaction(self.root) as work:
             ok, error = Future(), Future()

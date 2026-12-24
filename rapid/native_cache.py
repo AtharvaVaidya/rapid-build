@@ -93,6 +93,7 @@ class Products:
         self.packages = packages
         self.config = config
         self.key = None
+        self.prepared = None
         with ThreadPoolExecutor(1) as pool:
             stamp = pool.submit(mirror_stamp, packages, state)
             self.files = inventory(target)
@@ -171,6 +172,11 @@ class Products:
         return dict(product=str(entry / self.store.app), key=self.key, cache=method, target=self.target,
                     source_count=receipt["source_count"], entries=receipt["entries"])
 
+    @staticmethod
+    def inspect(product):
+        rebase(product)
+        return contents(product)
+
     def publish(self, product, result):
         dest = self.store.products / self.key
         if dest.exists() or dest.is_symlink():
@@ -189,8 +195,8 @@ class Products:
             stage.mkdir()
             bundle = stage / self.store.app
             product.rename(bundle)
-            rebase(bundle)
-            receipt = dict(key=self.key, files=contents(bundle), target=self.target, origin="native", checkout=str(ROOT),
+            files = self.prepared or self.inspect(bundle)
+            receipt = dict(key=self.key, files=files, target=self.target, origin="native", checkout=str(ROOT),
                            destination=self.compiler.get("destination", "simulator"),
                            configuration=self.compiler.get("configuration", "Debug"),
                            source_count=result["source_count"], entries=result["entries"])
