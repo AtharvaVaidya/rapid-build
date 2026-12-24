@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import plistlib
 import shutil
 import subprocess
 import tempfile
@@ -105,6 +106,8 @@ class ProjectTests(unittest.TestCase):
             self.assertEqual(receipt["key"], report["key"])
             self.assertEqual(receipt["compiled_units"], [])
             self.assertEqual(receipt["relinked"], ["Counter"] if method == "relink" else [])
+            if method == folder == "restore":
+                self.assertEqual(receipt.get("verifier"), "native")
             self.assertEqual(files(Path(receipt["product"])), reference)
 
         for method in kits:
@@ -147,6 +150,56 @@ class ProjectTests(unittest.TestCase):
         receipt = kits["restore"] / "recipe.json"
         receipt.write_bytes(receipt.read_bytes() + b"\n")
         self.assertIn("receipt changed", attempt("restore", "broken", fail=True))
+
+    def test_restore_checks_paths_and_relocates_only_metadata(self):
+        config = self.project / "rapid.json"
+        settings = json.loads(config.read_bytes())
+        settings.update(canonicalSources=True, sourceEnvironment="COUNTER_ROOT", sourceKey="CheckoutPath")
+        settings["inputs"].append("Template.plist")
+        config.write_text(json.dumps(settings))
+        info = {"CheckoutPath": "original", "Label": "unchanged"}
+        (self.project / "Template.plist").write_bytes(plistlib.dumps(info))
+        project = self.project / "Counter.xcodeproj/project.pbxproj"
+        project.write_text(project.read_text().replace("GENERATE_INFOPLIST_FILE = YES;",
+                                                       "INFOPLIST_FILE = Template.plist;"))
+        report = self.build(flags=["--export-product"])
+        kit = Path(report["restore_kit"])
+        relocated = self.work / "new folder"
+        shutil.copytree(self.project, relocated)
+        common = [ROOT / "bin/rapid", "restore", kit, "-project=Counter.xcodeproj",
+                  "--config", "rapid.json", "--json"]
+
+        def run(path, *extra):
+            return subprocess.run([*common, "-derivedDataPath=" + str(path), *extra], cwd=relocated,
+                                  env=self.env, capture_output=True, text=True)
+
+        for path in [kit / "other", relocated / "other", self.work / "temp/../other"]:
+            self.assertNotEqual(run(path).returncode, 0)
+            self.assertFalse(path.exists())
+        output = self.work / "output"
+        for flag in ["-configuration=Release", "-scheme=Other", "--cold", "-sdk=iphoneos", "--unknown"]:
+            self.assertNotEqual(run(output, flag).returncode, 0, flag)
+            self.assertFalse(list(output.rglob("*.app")))
+        fresh = self.work / "fresh"
+        result = run(fresh, "-scheme=Counter", "-configuration", "Debug")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        receipt = json.loads(result.stdout)
+        self.assertEqual(receipt.get("verifier"), "native")
+        original = Path(report["product"])
+        data = plistlib.loads((original / "Info.plist").read_bytes())
+        self.assertEqual(data["CheckoutPath"], str(self.project))
+        data["CheckoutPath"] = str(relocated)
+        expected = files(original)
+        content = plistlib.dumps(data, fmt=plistlib.FMT_BINARY)
+        expected["Info.plist"] = (expected["Info.plist"][0], hashlib.sha256(content).hexdigest())
+        self.assertEqual(files(Path(receipt["product"])), expected)
+        previous = self.work / "existing"
+        previous.mkdir()
+        fallback = run(previous)
+        self.assertEqual(fallback.returncode, 0, fallback.stderr)
+        self.assertEqual(files(Path(json.loads(fallback.stdout)["product"])), expected)
+        marker = "Rapid.noindex/Debug-iphonesimulator-Counter.app.json"
+        self.assertEqual(json.loads((previous / marker).read_bytes()), json.loads((fresh / marker).read_bytes()))
 
     def test_split_build_matches_and_rejects_changed_sources(self):
         expected = self.build(cold=True, configured=False)

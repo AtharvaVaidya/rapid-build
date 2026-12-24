@@ -6,6 +6,7 @@ from pathlib import Path
 import tempfile
 
 from inputs import atomic_json, clone, digest, packed, read_json
+from records import publication
 from store import contents
 
 
@@ -41,8 +42,7 @@ def publish(data, source, folder, key, cleanup=None, *, validate=None):
         else:
             source.rename(staged)
             observed_files = validate(staged)
-        seal = digest(packed(observed_files))
-        current = {"key": key, "digest": seal, "chunked": True}
+        current = publication(key, observed_files)
         # Cloning and verification may overlap disposal. Commit only on success.
         if cleanup is not None:
             cleanup.result()
@@ -52,7 +52,7 @@ def publish(data, source, folder, key, cleanup=None, *, validate=None):
                 prior = prior.get("previous")
                 if not prior or prior["digest"] != observed:
                     raise ValueError(f"Product changed outside Rapid at {dest}. Choose a separate -derivedDataPath")
-            if key == prior["key"] and observed == seal:
+            if key == prior["key"] and observed == current["digest"]:
                 atomic_json(marker, current)
                 return dest
             # Recovery accepts exactly the two known images until the swap commits.

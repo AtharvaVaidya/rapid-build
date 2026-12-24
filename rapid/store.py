@@ -9,12 +9,12 @@ import json
 import subprocess
 import os
 from pathlib import Path
-import plistlib
 import stat
 
 from project import CONFIG
 from inputs import ROOT, digest
 from project import TARGETS
+from records import rebased_metadata
 
 
 def checked_dir(path):
@@ -143,11 +143,9 @@ def raise_error(error):
 
 def rebase(bundle):
     info = bundle / "Info.plist"
-    data = plistlib.loads(info.read_bytes())
-    key = CONFIG.get("sourceKey")
-    if key and key in data and data[key] != str(ROOT):
-        data[key] = str(ROOT)
-        info.write_bytes(plistlib.dumps(data, fmt=plistlib.FMT_BINARY))
+    changed = rebased_metadata(info.read_bytes(), CONFIG.get("sourceKey"), str(ROOT))
+    if changed is not None:
+        info.write_bytes(changed)
 
 
 class Store:

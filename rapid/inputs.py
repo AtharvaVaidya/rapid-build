@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import ctypes
 import errno
-import hashlib
 import json
 import os
 from pathlib import Path
@@ -17,6 +16,7 @@ import tempfile
 
 from project import CONFIG, TARGETS, ROOT
 from recent import IGNORED
+from records import digest, packed
 
 HERE = Path(__file__).resolve().parent
 FLAGS = [
@@ -26,14 +26,6 @@ FLAGS = [
     "SWIFT_EMIT_LOC_STRINGS=NO", "ONLY_ACTIVE_ARCH=YES",
 ]
 LAYOUT = 3
-
-
-def digest(data: bytes) -> str:
-    return hashlib.sha256(data).hexdigest()
-
-
-def packed(value) -> bytes:
-    return json.dumps(value, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode()
 
 
 PLATFORMS = {"simulator": "iPhoneSimulator", "device": "iPhoneOS"}

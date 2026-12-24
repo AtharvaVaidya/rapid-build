@@ -21,7 +21,7 @@ constants: .build/constants
 	@mkdir -p .build
 	xcrun --sdk macosx clang -std=c17 -O2 -Wall -Wextra -Werror -c $< -o $@
 
-.build/recent: Sources/Recent.swift Sources/Inventory.swift .build/Generation.o
+.build/recent: Sources/Recent.swift Sources/Inventory.swift Sources/Restore.swift .build/Generation.o
 	xcrun --sdk macosx swiftc -O -parse-as-library -module-cache-path .build/modules -whole-module-optimization \
 		-import-objc-header Sources/Generation.h $^ -o $@
 

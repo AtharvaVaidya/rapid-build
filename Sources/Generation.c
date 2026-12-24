@@ -3,6 +3,7 @@
 #include "Generation.h"
 #include <CommonCrypto/CommonDigest.h>
 #include <dispatch/dispatch.h>
+#include <dlfcn.h>
 #include <fcntl.h>
 #include <stdatomic.h>
 #include <stddef.h>
@@ -223,4 +224,13 @@ int package_generation(const char *root, uint8_t result[32]) {
 
 int source_generation(const char *root, uint8_t result[32], struct timespec *latest) {
     return latest && tree_generation(root, result, latest);
+}
+
+int confine_restore(const char *profile) {
+    void *library = dlopen("/usr/lib/libsandbox.1.dylib", RTLD_NOW | RTLD_LOCAL);
+    if (!library) return 0;
+    int (*initialize)(const char *, uint64_t, char **) = dlsym(library, "sandbox_init");
+    int ok = initialize && initialize(profile, 0, NULL) == 0;
+    dlclose(library);
+    return ok;
 }

@@ -9,7 +9,7 @@ private struct Request: Decodable {
     let args: [String]
 }
 
-private struct FileStamp: Decodable {
+struct FileStamp: Decodable {
     struct Chunks: Decodable {
         let size: Int64
         let blocks: [String]
@@ -79,7 +79,7 @@ func hexString<Bytes: Sequence>(_ data: Bytes) -> String where Bytes.Element == 
     return String(decoding: bytes, as: UTF8.self)
 }
 
-private func digest(_ path: String) throws -> String {
+func digest(_ path: String) throws -> String {
     try checksum(Data(contentsOf: URL(fileURLWithPath: path)))
 }
 
@@ -89,7 +89,7 @@ func resolved(_ path: String) throws -> String {
     return String(cString: ptr)
 }
 
-private func selectedDeveloper() throws -> String {
+func selectedDeveloper() throws -> String {
     if let path = ProcessInfo.processInfo.environment["DEVELOPER_DIR"], !path.isEmpty {
         return try resolved(path)
     }
@@ -326,7 +326,7 @@ private func verifyDriver(_ driver: String, _ files: [String: String]) throws {
 /// Match both the compilation inputs and a staged app before publication.
 /// The driver has already parsed the receipt and, if requested, rebound the
 /// single checkout path in the property list using the normal build writer.
-private struct Export: Decodable {
+struct Export: Decodable {
     struct Compiler: Decodable {
         let developer: String
         let tools: [String: [Int64]]
@@ -346,6 +346,11 @@ private func verifyExport(_ args: [String]) throws {
     let data = try Data(contentsOf: URL(fileURLWithPath: path))
     guard checksum(data) == (kit as NSString).lastPathComponent else { throw Miss() }
     let p = try JSONDecoder().decode(Export.self, from: data)
+    try verifyProof(p, driver: driver, kit: kit, root: root, config: config, app: app, info: info)
+}
+
+func verifyProof(_ p: Export, driver: String, kit: String, root: String, config: String,
+                 app: String, info: String) throws {
     var developer = try selectedDeveloper()
     if developer.hasSuffix(".app") { developer += "/Contents/Developer" }
     let env = ProcessInfo.processInfo.environment
@@ -535,7 +540,12 @@ private struct Recent {
             let start = DispatchTime.now()
             guard CommandLine.arguments.count >= 2 else { throw Miss() }
             let args = Array(CommandLine.arguments.dropFirst(2))
-            var report = try verify(args, driver: resolved(CommandLine.arguments[1]))
+            let driver = try resolved(CommandLine.arguments[1])
+            if args.first == "restore" {
+                try restore(args, driver: driver, start: start)
+                return
+            }
+            var report = try verify(args, driver: driver)
             report.total = Double(DispatchTime.now().uptimeNanoseconds - start.uptimeNanoseconds) / 1e9
             report.cache = "local"
             report.cold = false

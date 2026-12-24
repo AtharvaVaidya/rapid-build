@@ -46,7 +46,7 @@ bin/rapid restore "$restore_kit" -project App.xcodeproj -derivedDataPath .build/
 ```
 
 - `relink_kit` contains objects and resources. Rapid links each executable again.
-- `restore_kit` contains the finished app. Rapid checks a private copy before publishing it.
+- `restore_kit` contains the finished app. Rapid checks a private copy before publishing it. With an explicit project and a new output directory on a volume supporting clones, `--json` reports `"verifier": "native"` when the fast path succeeds.
 
 Use only your own trusted exports. Keep the same driver, toolchain and package mirror, and repeat any `--config` and `--packages` options. A configuration with `canonicalSources` can relocate the source checkout. Rapid rewrites the configured `sourceKey` in the app property list for the new path.
 
