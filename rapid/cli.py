@@ -25,6 +25,8 @@ def options(argv):
     p.add_argument("-derivedDataPath", type=Path, metavar="DIR", help="Dedicated Rapid output directory")
     p.add_argument("-clonedSourcePackagesDirPath", "--packages", type=Path, dest="packages", metavar="DIR",
                    help="Offline mirror with pinned checkouts and binary artifacts")
+    p.add_argument("--prebuilt", type=Path, metavar="DIR",
+                   help="Read matching packages, resources and SDK imports from a trusted build directory")
     p.add_argument("-jobs", type=int, default=min(os.cpu_count() or 1, 18), metavar="N")
     p.add_argument("--config", type=Path, help="Optional project description for custom layouts")
     p.add_argument("--cold", action="store_true", help="Start with empty build and import caches")
@@ -62,6 +64,8 @@ def options(argv):
         args.cold = export
     if args.repair and (args.plan or args.cold):
         p.error("Use --repair for a regular build")
+    if args.prebuilt and (args.cold or args.plan or args.reuse or args.pair):
+        p.error("Use --prebuilt with a regular build")
     if args.pair:
         if not args.cold or args.plan or args.destination != "simulator" or args.configuration != "Debug":
             p.error("Paired builds require --cold, Debug, a simulator and the build action")
@@ -93,6 +97,14 @@ def options(argv):
     if args.packages and (args.data == args.packages or args.data in args.packages.parents
                           or args.packages in args.data.parents):
         p.error("Keep the package mirror separate from the output directory")
+    if args.prebuilt:
+        path = args.prebuilt.expanduser()
+        if path.is_symlink():
+            p.error("Expected a build directory, found a link")
+        args.prebuilt = path.resolve(strict=True)
+        for other in (args.data, args.packages):
+            if other and (other.is_relative_to(args.prebuilt) or args.prebuilt.is_relative_to(other)):
+                p.error("Keep the prebuilt directory separate from the output and mirror")
     if args.reuse and (args.data == args.kit or args.kit in args.data.parents or args.data in args.kit.parents):
         p.error("Keep the saved build separate from the output directory")
     return args

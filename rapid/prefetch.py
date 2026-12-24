@@ -43,11 +43,11 @@ def resolve(tool, work, item, index):
 
 
 @contextmanager
-def prefetch(tool, project, work, jobs):
+def prefetch(tool, project, work, jobs, shared=None):
     tool.prefetched = False
     # Leave enough workers for the manifest reader.
     lock = project.dir / "project.xcworkspace/xcshareddata/swiftpm/Package.resolved"
-    if (not work or tool.destination != "simulator" or tool.release or jobs <= MANIFEST_WORKERS
+    if (shared or not work or tool.destination != "simulator" or tool.release or jobs <= MANIFEST_WORKERS
             or (tool.state / "imports").exists() or (tool.state / "manifests").exists()
             or not lock.is_file() or not read_json(lock)["pins"]):
         yield

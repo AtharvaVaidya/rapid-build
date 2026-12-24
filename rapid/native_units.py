@@ -78,6 +78,8 @@ class Units:
         if self.args.shared:
             self.readers.append(self.args.shared.resolve() / "units")
         self.asset_key, self.common, self.keys, self.direct = fingerprints(build.graph, products)
+        self.prebuilt = set()
+        self.prebuilt_assets = False
         self.exports = {}
         self.restored = {}
         self.linked = {}
@@ -96,9 +98,13 @@ class Units:
         self.lookup = 0.0
         self.catalog = Catalog(self, fingerprints)
 
-    def _find(self, key, kind):
+    def _find(self, key, kind, *, local=False):
         if not self.args.rebuild:
             for root in self.readers:
+                # Only packages and their inputs can come from another build.
+                # Entry modules and finished executables stay local.
+                if root != self.local and (local or kind == "links"):
+                    continue
                 path = root / kind / key
                 if path.exists() or path.is_symlink():
                     return path
@@ -114,7 +120,7 @@ class Units:
         start = time.monotonic()
         checked, trees = {}, {}
         for name, key in self.keys.items():
-            path = self._find(key, "modules")
+            path = self._find(key, "modules", local=name in self.build.graph.project.entries)
             if path:
                 files, record = _receipt(path, key, "modules")
                 checked[name] = files, record
@@ -130,6 +136,7 @@ class Units:
             return False
         files, record = found
         build = self.build
+        self.prebuilt_assets = not files.is_relative_to(self.local)
         clone(files, build.inputs)
         self.catalog.install()
         for name, node in {**build.graph.targets, **build.graph.project.entries}.items():
@@ -168,6 +175,10 @@ class Units:
                 clone(files / part, path)
         # Link from the immutable store only after checking every part, including the interface.
         compiler.objects[name] = {s: files / o.name for s, o in compiler.objects[name].items()}
+        if not files.is_relative_to(self.local):
+            if name in self.build.graph.project.entries:
+                raise ValueError("Unexpected prebuilt entry module")
+            self.prebuilt.add(name)
         self.restored[name] = previous or self.keys[name]
         return name
 
@@ -376,6 +387,7 @@ class Units:
                      for name, primary in compiler.constants.items() if name in pending}
         return {"updated_catalog": self.catalog.module, "incremental": self.driver_jobs, "imports": imports,
                 "constant_files": constants,
+                "prebuilt": sorted(self.prebuilt), "prebuilt_assets": self.prebuilt_assets,
                 "asset_hit": self.asset_hit, "reused": len(self.hits),
                 "unchanged_imports": sorted(self.unchanged_imports), "compiled_units": pending,
                 "relinked": sorted(self.linked), "reused_links": sorted(self.saved_links),

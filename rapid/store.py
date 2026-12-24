@@ -39,6 +39,33 @@ def exclusive(path, *, wait=True):
         yield
 
 
+@contextlib.contextmanager
+def prebuilt_entries(directory):
+    """Hold the producer stable until consumers finish linking its checked files."""
+    if directory is None:
+        yield None
+        return
+    root = directory / "Rapid.noindex"
+    entries = root / "entries"
+    for path in (directory, root, entries):
+        info = path.lstat()
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o022:
+            raise ValueError("Use a trusted, private build directory for --prebuilt")
+    fd = os.open(root / "build.lock", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as lock:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_nlink != 1:
+            raise ValueError("Invalid producer lock")
+        try:
+            fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise ValueError("Prebuilt directory is being updated") from exc
+        for part in ("units", "units/modules", "units/assets", "imports", "manifests"):
+            if (entries / part).is_symlink():
+                raise ValueError("Unexpected link in prebuilt directory")
+        yield entries
+
+
 def stream_hash(path):
     # Sequential reads avoid a page fault per mapped page on a newly cloned bundle.
     result = hashlib.sha256()

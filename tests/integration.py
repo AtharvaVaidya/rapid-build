@@ -65,6 +65,46 @@ class ProjectTests(unittest.TestCase):
         self.assertTrue(json.loads((state / "events.json").read_bytes()))
         self.assertEqual(files(Path(report["product"])), files(Path(control["product"])))
 
+    def test_fresh_consumer_reuses_only_matching_packages(self):
+        base = self.build()
+        expected = files(Path(base["product"]))
+        producer = self.data
+        state = producer / "Rapid.noindex/entries"
+        before = files(state)
+        flags = ("--prebuilt", str(producer))
+        self.data = self.work / "consumer"
+        fresh = self.build(flags=flags)
+        self.assertEqual(fresh["prebuilt"], ["Components", "Model"])
+        self.assertTrue(fresh["prebuilt_assets"])
+        self.assertEqual(fresh["compiled_units"], ["Counter"])
+        self.assertEqual(fresh["reused_links"], [])
+        self.assertEqual(fresh["relinked"], ["Counter"])
+        self.assertEqual(files(Path(fresh["product"])), expected)
+
+        self.data = self.work / "edited"
+        old = self.title.read_bytes()
+        stamp = self.title.stat()
+        self.title.write_bytes(old.replace(b"Total", b"Count"))
+        os.utime(self.title, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+        edited = self.build(flags=flags)
+        self.assertEqual(edited["prebuilt"], ["Model"])
+        self.assertEqual(edited["compiled_units"], ["Components", "Counter"])
+        self.assertNotEqual(files(Path(edited["product"])), expected)
+        self.assert_matches_clean(edited)
+        self.assertEqual(files(state), before)
+
+        self.title.write_bytes(old)
+        self.data = self.work / "damaged"
+        module = next(path.parent for path in (state / "units/modules").glob("*/receipt.json")
+                      if json.loads(path.read_bytes())["module"] == "Components")
+        obj = next((module / "files").glob("*.o"))
+        meta = obj.stat()
+        data = obj.read_bytes()
+        obj.write_bytes(bytes([data[0] ^ 1]) + data[1:])
+        os.utime(obj, ns=(meta.st_atime_ns, meta.st_mtime_ns))
+        self.assertIn("Damaged modules", self.build(flags=flags, expect_failure=True))
+        self.assertFalse((self.data / "Build").exists())
+
     def test_saved_builds_match_and_reject_wrong_inputs(self):
         config = self.project / "rapid.json"
         settings = json.loads(config.read_bytes())

@@ -35,6 +35,9 @@ class ReceiptTests(unittest.TestCase):
         self.units = Units.__new__(Units)
         self.units.keys = {**self.keys, "New": "c" * 64}
         self.units.readers = [self.root]
+        self.units.local = self.root
+        self.units.build = SimpleNamespace(graph=SimpleNamespace(project=SimpleNamespace(entries={})))
+        self.units.prebuilt = set()
         self.units.args = SimpleNamespace(rebuild=False)
 
     def client(self):

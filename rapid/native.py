@@ -17,7 +17,7 @@ from native_tools import Tools, layout_options
 from project import CONFIG, ROOT, TARGETS, configure
 from prefetch import prefetch
 from publish import publish
-from store import exclusive
+from store import exclusive, prebuilt_entries
 from workspace import local_cache, transaction
 
 
@@ -89,10 +89,10 @@ def compile_product(args, state, defer=None):
     if mirror is None:
         mirror = state / "offline"
         (mirror / "checkouts").mkdir(parents=True, exist_ok=True)
-    packages = Manifests(tool, state, mirror)
+    packages = Manifests(tool, state, mirror, args.shared)
     try:
         with (nullcontext() if args.plan else transaction(state, defer)) as work:
-            with prefetch(tool, project, work, args.jobs):
+            with prefetch(tool, project, work, args.jobs, args.shared):
                 # A configured build declares its whole input set up front. In
                 # discovery mode a local manifest can add roots outside the project.
                 packages.read(project, products.include_local if selected and products else None)
@@ -170,7 +170,8 @@ def build(args):
                 write_receipt(args, args.products.compiler, args.products.files, report)
         return report
 
-    with exclusive(cache / "build.lock", wait=not args.pair):
+    with exclusive(cache / "build.lock", wait=not args.pair), prebuilt_entries(args.prebuilt) as source:
+        args.shared = source
         if args.cold:
             with tempfile.TemporaryDirectory(dir=cache, prefix="cold-") as fresh:
                 return run(Path(fresh))
