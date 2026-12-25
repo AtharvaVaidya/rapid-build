@@ -130,3 +130,38 @@ fn verified_dependency_reuse() {
     assert!(!bad.status.success());
     assert!(String::from_utf8_lossy(&bad.stderr).contains("Damaged dependency entry"));
 }
+
+#[test]
+#[ignore = "requires the simulator SDK and xcodegen"]
+fn opaque_result_change_rebuilds_caller_even_with_same_size_and_time() {
+    let f = Fixture::new();
+    let folder = f.0.join("project/Library/Sources/Components");
+    fs::write(
+        folder.join("Title.swift"),
+        "func title() -> String { labelValue().description }\n",
+    )
+    .unwrap();
+    let helper = folder.join("Payload.swift");
+    let before = "func labelValue() -> some CustomStringConvertible { 1234 }\n";
+    let after = before.replace("1234", "\"ok\"");
+    assert_eq!(before.len(), after.len());
+    fs::write(&helper, before).unwrap();
+    let modified = helper.metadata().unwrap().modified().unwrap();
+    let (_, baseline) = f.run(true);
+
+    // The signature is unchanged. The caller can still depend on the concrete
+    // type selected by the other source file in the same module.
+    fs::write(&helper, after).unwrap();
+    fs::File::options()
+        .write(true)
+        .open(&helper)
+        .unwrap()
+        .set_modified(modified)
+        .unwrap();
+    assert_eq!(helper.metadata().unwrap().modified().unwrap(), modified);
+    let (report, changed) = f.run(true);
+    assert_eq!(report["dependencies_cache"]["reused"], json!(["Model"]));
+    assert_eq!(report["dependencies_cache"]["generated_imports"], 0);
+    assert_ne!(baseline, changed);
+    assert_eq!(changed, f.run(false).1);
+}
