@@ -1,5 +1,7 @@
 # Rapid
 
+[![License: MITNC-1.1](https://img.shields.io/badge/License-MITNC--1.1-red.svg)](LICENSE)
+
 **A fast, content-verified iOS build driver written in Rust.**
 
 Rapid replaces the build orchestration layer around Apple's toolchain for supported iOS apps. It reads your Xcode project and Swift package graph, schedules `swift-frontend`, `clang`, `actool`, and `ld` directly, caches verified build artifacts, and publishes a finished `.app` bundle—without modifying the Swift compiler.
@@ -206,4 +208,4 @@ Always compare your app's behavior, resources, and extensions against an indepen
 
 Rapid is currently in early experimental development. Issues and minimal reproducible bug reports (especially around unsupported project layouts, invalidation edge cases, or compiler-output mismatches against `--cold`) are very welcome.
 
-No license file has been selected yet—check back before redistributing or using in production.
+Rapid is licensed under the [MIT + No Capture License (MITNC-1.1)](LICENSE) (`LicenseRef-MITNC-1.1`) — a source-available license granting MIT permissions to everyone except AI labs practicing asymmetric research restrictions or VIP gating, with text-and-data-mining rights reserved (EU 2019/790 Art. 4(3)) while still permitting ephemeral AI tool use by non-excluded users.
