@@ -1,116 +1,209 @@
 # Rapid
 
-Build an unsigned arm64 iOS app from a project and its pinned packages. Rapid reads the target graph, schedules compilation and resource work, links each executable and prints the path to the finished bundle.
+**A fast, content-verified iOS build driver written in Rust.**
 
-This is an experimental build driver for a subset of projects. It uses the installed Swift compiler, resource tools and linker. Its main use today is local simulator development.
+Rapid replaces the build orchestration layer around Apple's toolchain for supported iOS apps. It reads your Xcode project and Swift package graph, schedules `swift-frontend`, `clang`, `actool`, and `ld` directly, caches verified build artifacts, and publishes a finished `.app` bundle—without modifying the Swift compiler.
 
-## Reuse dependencies with the experimental Rust driver
+> **Status:** Experimental. Built and benchmarked for local arm64 iOS Simulator Debug workflows on Apple Silicon Macs. Unsigned device builds exist; signing, archiving, and full Xcode build-system parity are out of scope today.
 
-For simulator Debug builds, keep the same checkout and build directory between runs. The first run compiles everything. Later runs restore verified package objects, module interfaces, SDK imports, resources and unaffected extensions. The launch target always compiles and links.
+---
+
+## Why Rapid
+
+Large Swift apps spend a surprising share of build time doing everything *except* compiling the line you just edited:
+
+- **Re-evaluating package graphs and manifests** on every invocation.
+- **Regenerating hundreds of identical Clang module imports (`.pcm`)** across compiler jobs (in one real app benchmark, 798 implicit `.pcm` files turned out to be just 132 distinct Clang modules compiled up to 12× each).
+- **Copying unchanged build outputs**—object files, resource bundles, and `.app` scaffolding—into fresh staging directories.
+- **Serializing resource compilation** (`actool`) ahead of Swift compilation even when most targets don't depend on the asset catalog.
+- **Relinking unchanged dependencies** from hundreds or thousands of static `.o` files on every one-line edit.
+
+Rapid exists to test a simple idea: **keep the real compiler and linker, strip out every redundant step around them, and refuse to trade correctness for speed.**
+
+Every cached unit is fingerprinted by content (sources, generated headers, `headerSearchPath` trees, compiler flags, dependency closure, package inputs, and toolchain identity), verified before reuse, and tested against independent `--cold` controls.
+
+---
+
+## Measured Performance
+
+Benchmarked on a modular production iOS app (~222,000 lines of first-party Swift, 1,180 Swift files, 53 compiled modules, 30 resource groups), **16-core M4 Max, Xcode 27.3, Swift 6.4.4, arm64 iOS Simulator Debug, `-jobs 16`**, with pre-resolved packages and warm OS filesystem caches. Timings measure the driver process through `.app` publication (simulator install and launch excluded).
+
+| Scenario | Baseline Rust Driver (`--reuse-dependencies`) | Current `main` | What happens |
+|---|---:|---:|---|
+| No edit (rebuild) | `2.05 s` | **`0.14 s`** | Whole-product fast hit (`0` units compiled) |
+| Switch scheme back to app | `29.93 s` | **`0.14 s`** | Scoped cache keys + whole-product hit |
+| One-line app edit (`dynamicDeps`) | `2.23 s` | **`1.14 s`** | `52/53` zero-clone hits, cached `.app` skeleton, `RapidDeps.dylib` cuts link `0.51 s → 0.35 s` |
+| One-line app edit (stock link) | `2.23 s` | **`1.24 s`** | `52/53` zero-clone hits, cached `.app` skeleton, live PCM cache |
+| Feature module edit | `3.34 s` | **`2.95 s`** | Rebuilds 2 units, reuses `51/53` + bundle skeleton |
+| Add a new Swift file in a local package | `30.21 s` | **`4.04 s`** | Scoped keys avoid wiping unrelated cached units (`51/53` reused) |
+| Switch to a companion scheme | `31.56 s` | **`11.5–13.7 s`** | Reuses `51/55` units and `28/30` resource bundles |
+| Shared design-token edit (21 dependents) | `17.81 s` | **`13.8 s`** *(idle)* | Rebuilds 21 units; Swift serializes `static let` literals into `.swiftmodule` |
+| Empty-cache build (cold) | `35.66 s` | **`30.4 s`** *(idle)* | Unified simulator target flags + resource/compile overlap |
+
+**Correctness checks run on the same app:**
+- Edited builds (app tweak, feature module edit, shared token edit) matched independent `--cold` builds **byte for byte** by executable SHA-256.
+- Both stock-linked and `dynamicDeps` (`RapidDeps.dylib`) `.app` bundles installed and launched on a throwaway iPhone 17 Pro iOS Simulator.
+- Whole-unit invalidation is intentional: earlier experiments showed file-level incremental batching can silently miss changes to functions returning opaque Swift types (`some P`). Rapid's integration suite explicitly tests same-size, same-timestamp edits to opaque return types.
+
+*(Cold and shared-token numbers depend heavily on machine load; a contended run during final verification measured `34.4–35.8 s` cold and `22.0 s` for the 21-unit edit.)*
+
+---
+
+## How It Works
+
+```text
+  .xcodeproj + Swift packages + rapid.json
+                     │
+                     ▼
+        Content fingerprints + APFS gen hints
+          (sources, flags, headerSearchPath,
+           dependency closure, toolchain ID)
+                     │
+          ┌──────────┴──────────┐
+          │ unchanged product?  │
+          ▼ yes                 ▼ no
+   0.14 s fast hit    ┌─────────┴────────────────────────────────┐
+                      │ Schedule DAG across N cores              │
+                      │  • Restore verified units (read-only .o) │
+                      │  • Reuse persistent pcm-live imports     │
+                      │  • Overlap uncached actool / binary prep │
+                      │    with Swift & Clang frontend jobs      │
+                      └─────────┬────────────────────────────────┘
+                                ▼
+             Restore cached .app skeleton (if resources hit)
+                                │
+                                ▼
+            Link launch target (stock static or RapidDeps.dylib)
+                                │
+                                ▼
+         Verify inputs unchanged → atomic RENAME_SWAP publish
+```
+
+Key design choices in the Rust driver (`src/`):
+
+- **Whole-product fast hit:** When the full input hash and APFS generation stamp match the published `.app`, Rapid returns in ~`0.14 s` without spawning a compiler or linker.
+- **Scoped unit invalidation:** Each compiled module is keyed on its own inputs, transitive closure, and compiler flags—not the global build task. Adding a file to one module or switching schemes preserves unrelated modules and resources.
+- **Zero-clone verified reads:** Verified cache hits pass read-only `.o` paths directly to the linker instead of cloning every object into a temporary workspace.
+- **Persistent live import cache (`pcm-live`):** Repeat local builds keep compiled Clang modules in place instead of copying ~700 `.pcm` files per run, gated by a key and APFS generation check.
+- **Cached `.app` bundle skeleton:** Code-only edits skip re-assembling resources, icons, and embedded frameworks—only the newly linked executable is dropped in.
+- **Overlapped resource compilation:** Pure-Rust resource accessors are emitted upfront so `actool` and binary framework prep run in parallel with Swift/Clang compilation instead of forming a serial barrier (cutting the barrier from `4.3 s` to `~0.1 s` on the benchmark app).
+- **Optional `dynamicDeps` (`RapidDeps.dylib`):** In simulator Debug builds, third-party package objects can be linked once into a cached `@rpath/RapidDeps.dylib`, reducing per-edit link time (`0.51 s → 0.35 s` in the benchmark).
+
+---
+
+## Quickstart
+
+### Prerequisites
+
+- Apple Silicon (`arm64`) Mac
+- Xcode with an iOS Simulator SDK
+- Rust `1.89+` (for the native Rust driver)
+- [`xcodegen`](https://github.com/yonaskolb/XcodeGen) (to generate the example project)
+- Python 3.9+ (only for legacy scripts / `make verify`)
+
+### Run the bundled example
 
 ```sh
 cargo build --release
 (cd Examples/Counter && xcodegen generate)
-target/release/rapid build -project Examples/Counter/Counter.xcodeproj \
-  -scheme Counter --config Examples/Counter/rapid.json \
-  -derivedDataPath .build/native-example --reuse-dependencies --json
+
+# First build (compiles everything and populates local cache)
+target/release/rapid build \
+  -project Examples/Counter/Counter.xcodeproj \
+  -scheme Counter \
+  --config Examples/Counter/rapid.json \
+  -derivedDataPath .build/rapid-example \
+  --reuse-dependencies --json
 ```
 
-Run the last command again after an edit. Inspect `compiled_units`, `resources_reused` and `dependencies_cache`. The import counters distinguish files restored from files generated during compilation.
+Run the same command again to see a whole-product fast hit (`"cache": "product"`, `"compiled_units": []`). Then edit `Examples/Counter/Library/Sources/Components/Title.swift` and rebuild—inspect `compiled_units`, `resources_reused`, and `dependencies_cache` in the JSON output.
 
-Rapid checks complete units and their transitive dependencies. A shared module edit rebuilds all consumers. Graph or toolchain changes can invalidate more. The cache is local to one build location because compiled imports embed paths. Use only trusted package sources and build directories. If a local entry fails verification, rebuild with `--repair`. For a clean control, replace `--reuse-dependencies` with `--cold`.
+- **Clean control:** replace `--reuse-dependencies` with `--cold`.
+- **Recover from damaged cache entries:** pass `--repair` to quarantine bad entries and rebuild cleanly without clobbering the previous app until publication succeeds.
 
-Run `cargo test` for the local checks and `cargo test --test reuse -- --ignored` for the SDK integration test.
-
-## Try the example
-
-Use an arm64 Mac with the developer toolchain, an iOS Simulator SDK, Python 3.9 or later and the `xcodegen` command for the example. Run these commands from the repository root.
+### Run the test suite
 
 ```sh
-make
-(cd Examples/Counter && xcodegen generate)
-bin/rapid build -project Examples/Counter/Counter.xcodeproj \
-  -scheme Counter --config Examples/Counter/rapid.json --json
+# Unit tests (no SDK required beyond toolchain basics)
+cargo test
+
+# End-to-end SDK integration tests (requires iOS Simulator SDK + xcodegen)
+cargo test --test reuse -- --ignored
+
+# Lint & formatting
+cargo fmt --check
+cargo clippy --all-targets -- -D warnings
 ```
 
-Edit `Examples/Counter/Library/Sources/Components/Title.swift` and run the build again. The JSON lists which modules compiled and which executables were relinked. Add `--cold` for an independent build in an empty work directory. Use `make verify` to exercise the example in a temporary checkout.
+---
 
-## Build a project
+## Using Rapid on Your Project
 
 ```sh
-bin/rapid plan -project /path/to/App.xcodeproj -scheme App --packages /path/to/packages
-bin/rapid build -project /path/to/App.xcodeproj -scheme App --packages /path/to/packages \
-  -derivedDataPath /path/to/private-output -configuration Debug -sdk iphonesimulator --json
+# Inspect the discovered build graph
+target/release/rapid plan \
+  -project /path/to/App.xcodeproj \
+  -scheme App \
+  --packages /path/to/packages
+
+# Build with verified local reuse
+target/release/rapid build \
+  -project /path/to/App.xcodeproj \
+  -scheme App \
+  --packages /path/to/packages \
+  -derivedDataPath /path/to/output \
+  -configuration Debug \
+  -sdk iphonesimulator \
+  -jobs 16 \
+  --reuse-dependencies --json
 ```
 
-- Pick the app target by name. Custom layouts can use a [project description](Examples/Counter/rapid.json). Include all source, resource and configuration roots. Use a dedicated output directory outside the source tree or under its `.build` directory.
-- Omit `--packages` for local dependencies. For remote dependencies, supply an offline directory with `checkouts/` matching the resolved revisions and extracted binary frameworks under `artifacts/`. Checkouts and binaries must come from a trusted source. Fingerprinting detects changes and cannot establish provenance.
-- `-jobs N` controls the scheduler. By default the driver recompiles a changed Swift module as a unit. The optional `incremental` list enables isolated primary file jobs for named package modules in simulator Debug builds. The compiler may schedule affected files in addition to those edited.
-- To check a large module in parallel, try `"interfaceParts": {"Components": 4}`. This splits the compiler's interface work into fixed groups. Every group sees the full source list. The compiler merges the results in source order before clients start. This can shorten edits while spending more CPU time on a clean build. Use it for incremental simulator modules without generated headers. Paired builds do not support this option.
-- For a large incremental module, try `"incrementalBatches": {"Components": 4}` to compile four groups. The module must also be listed in `incremental`. A single edit recompiles every file in its original group because a caller can embed another primary’s opaque result type. The driver compares the full frontend request with the clean build and rebuilds the module if the requests differ or other files need compilation. This can cost more than isolated files. The reported file count includes discarded attempts. Grouped modules never use early primary predictions.
-- Set `"earlyPrimary": true` to start a likely single-file job while the compiler driver checks dependencies. This experiment requires at least three jobs for the module. A candidate can replace only an identical request from the driver. A diagnostic or argument mismatch runs the regular job. Check `incremental.<module>.early` in the JSON output. The extra work can slow a build when the prediction misses.
-- Set `"earlyLink": true` to link a simulator Debug app while one incremental module finishes checking its interface. The linker uses the new objects and predicts unchanged clients from the previous local build. Every client must pass normal dependency checks and the ordered input paths must match exactly. A rebuild, a mismatch or any linker diagnostic discards the prediction. `early_links` lists the executables accepted on a build. Cold, shared and paired builds skip this step.
-- With early linking enabled, set `"predictObjects": ["Components"]` to try linking during compilation of a single edited file in a listed incremental module. This optional experiment handles some ASCII string changes, references to numbered members and small changes to eight-digit hexadecimal literals. The compiler still runs. Every object in that module must match the final compiler output byte for byte. A wrong guess can cost an extra link. Unsupported edits use the regular build path.
-- `--cold` bypasses all earlier project products, module outputs and generated imports. It leaves the app and build trace in the output directory and skips writing disposable cache entries. It still uses the installed SDK, existing packages and normal filesystem caches. Build timing excludes installing the app and displaying the first frame.
+For remote Swift packages, `--packages` expects an offline mirror containing `checkouts/` matching resolved revisions and extracted binary frameworks under `artifacts/`. Custom project layouts can pass `--config rapid.json` (see [Examples/Counter/rapid.json](Examples/Counter/rapid.json)).
 
-### Reuse a checked build in a fresh output directory
+### Notable `rapid.json` options
 
-Run `make`, then use either export flag or both on a Debug simulator build. Each export starts with empty project caches. Save the paths from the JSON receipt.
+| Option | Purpose |
+|---|---|
+| `batches` | Map of module name → number of parallel Swift frontend batches |
+| `unifySimDebugTarget` | Unifies simulator Debug target flags across targets to cut duplicate Clang `.pcm` compilations (`799 → 682` in benchmark) |
+| `dynamicDeps` | Links pinned external package objects into a cached `@rpath/RapidDeps.dylib` for faster simulator Debug relinks |
+| `canonicalSources` | Maps checkout paths to virtual VFS prefixes (`/^src`, `/^packages`, `/^wt`) |
+| `wmoThreads` | Thread count when a module compiles as a single whole-module batch |
 
-```sh
-bin/rapid build -project App.xcodeproj --export-modules --export-product \
-  -derivedDataPath .build/producer --json
-bin/rapid relink "$relink_kit" -project App.xcodeproj -derivedDataPath .build/linked
-bin/rapid restore "$restore_kit" -project App.xcodeproj -derivedDataPath .build/restored
-```
+### Repository layout
 
-- `relink_kit` contains objects and resources. Rapid links each executable again.
-- `restore_kit` contains the finished app. Rapid checks a private copy before publishing it. With an explicit project and a new output directory on a volume supporting clones, `--json` reports `"verifier": "native"` when the fast path succeeds.
+- `src/` — **Current native Rust build driver** (`cargo build --release`).
+- `Sources/Generation.{c,h}` — APFS `getattrlistbulk` directory generation scanner compiled into the driver via `build.rs`.
+- `Examples/Counter/` — Minimal self-contained XcodeGen + SwiftPM sample app.
+- `tests/reuse.rs` — End-to-end reuse, corruption recovery, and opaque-return-type correctness tests.
+- `rapid/` & `bin/rapid` — Earlier Python prototype retained for reference and legacy experiments (`make test`).
 
-Use only your own trusted exports. Keep the same driver, toolchain and package mirror, and repeat any `--config` and `--packages` options. A configuration with `canonicalSources` can relocate the source checkout. Rapid rewrites the configured `sourceKey` in the app property list for the new path.
+---
 
-Both commands verify the source inventory and output files. They refuse changed inputs or occupied destinations. Run `build` after an edit. Measure export, relink and restore separately. Only the export compiles source.
+## Current Boundaries & Security
 
-### Split a cold build between two Macs
+Rapid intentionally prioritizes correctness and small surface area over trying to match every corner of Xcode:
 
-Use two trusted machines with the same toolchain, Rapid version, checkout and offline packages at identical absolute paths. Each needs its own private output directory. With `bin/rapid` on both paths, run this from the receiving machine.
+- **Primary target:** unsigned `arm64` iOS Simulator Debug builds. Device output is unsigned only; code signing, provisioning, and App Store archives are not generated.
+- **Unsupported build features:** custom shell build phases, SwiftPM plugins, user-defined Swift macros, custom package traits, XIB/Storyboard/CoreData/String Catalog/Metal/CoreML compilers, indexing, Xcode Previews, and App Intents metadata extraction.
+- **Local cache only (for now):** Compiled Clang `.pcm` and `.swiftmodule` files still embed absolute paths, so `--reuse-dependencies` requires keeping the same checkout and output path between runs.
+- **Trust model:** Fingerprinting detects accidental changes and corruption, not provenance. Build only trusted checkouts and keep the output/cache directory private—anyone who can write to a build cache can supply executable code.
 
-```sh
-set -o pipefail
-ssh -T builder 'cd /work/App && rapid build -project App.xcodeproj -scheme App --packages /work/packages --cold --send-objects' |
-  rapid build -project /work/App/App.xcodeproj -scheme App --packages /work/packages --cold --receive-objects --json
-```
+Always compare your app's behavior, resources, and extensions against an independent clean build before relying on Rapid for a workflow.
 
-Both machines plan the Debug simulator build independently. The sender reserves stdout for compiler outputs. The receiver checks the inputs, each object group and the generated sources before publishing the app. A broken pipe or mismatch fails the build. Use an authenticated connection to a trusted peer because the transferred files contain executable code. This mode requires automatic project discovery and at least one eligible package module.
+---
 
-### Updating images
+## Where Rapid Is Going
 
-Set `"resourceOnlyCatalog": "Library/Sources/Components/Artwork.xcassets"` to opt in for one local Swift package catalog in Debug simulator builds. Use it only for a processed catalog whose images have no other consumers during the build. Leave it off if a manifest, source directive or other build tool reads the image data directly.
+1. **Cross-path & remote artifact caching** — Turn implicit Clang modules into explicit modules via `swift-frontend -scan-dependencies` and eliminate remaining absolute-path leaks in `.swiftmodule` files so clean CI runners and different developer checkouts can share cached outputs safely. *(Early probes already produced path-free `.pcm` and `.o` files; closing the remaining `.swiftmodule` path leak is next.)*
+2. **Sub-10-second cold builds via distributed compilation** — On the 16-core benchmark app (`~400–435 s` total compile CPU, longest single batch `~10–11.5 s`), list-scheduling floors drop from `~24–27 s` (16 cores) → `~12–14 s` (32 cores) → `~10–11.5 s` (48 cores). Combining explicit portable modules with multi-Mac fan-out pushes empty-cache builds toward the single-job wall.
+3. **Sub-500 ms incremental edits** — On a one-line edit today (`1.14 s`), remaining time is `0.35 s` linker + `0.15 s` Swift frontend + `~0.64 s` driver/hashing overhead. Moving hot local modules to dynamic libraries and keeping a warm resident driver daemon targets sub-half-second edits.
+4. **Broader CI & device coverage** — Expand SwiftPM/Xcode build-setting coverage and support signed physical-device builds once simulator parity is rock-solid.
 
-Rapid recompiles the complete package catalog and regenerates its Swift symbols when existing image bytes change. It compares generated code and the rest of the bundle before reusing compiled objects. The app and each extension receive the new archive. Resource names, catalog metadata and unrelated inputs stay in the ordinary dependency checks. `updated_catalog` names the module, and `reused_links` lists reused executables. Run a separate `--cold` build to check the result.
+---
 
-### Editing shared constants
+## Contributing & License
 
-For simulator Debug builds, run `make constants` once and add `"constantFiles": {"Components": "Library/Sources/Components/Metrics.swift"}` to the example configuration. Each entry selects one file in a package module. Either remove `Components` from `incremental` or give it an `incrementalBatches` count.
+Rapid is currently in early experimental development. Issues and minimal reproducible bug reports (especially around unsupported project layouts, invalidation edge cases, or compiler-output mismatches against `--cold`) are very welcome.
 
-Rapid compiles that file from the original source. While compiling the interface and sibling files it puts the same values in private function bodies. This keeps values out of the serialized declarations. A same-width edit to a decimal integer can then reuse the other objects. Check `constant_files` in the JSON result for the decision.
-
-With grouped compilation, the driver keeps a complete set of objects for the projected sources. It links the original initializer from a separate compiler job. An edit to a sibling can reuse its unchanged groups. Changing the initializer starts a new batch history the next time a sibling changes.
-
-The syntax check accepts simple enums and numeric extensions with explicitly typed `static let` properties of type `CGFloat` or `Double`. Other files use ordinary compilation. Changes to the declaration, other sources, compiler inputs or job grouping prevent sibling reuse. Compare the resulting app against a clean build with this option removed when adopting it.
-
-## Boundaries
-
-Use projects with Swift app targets, ordinary package targets, supported framework dependencies and standard resources. Project settings support is partial. In particular, custom build phases, package plugins, user-defined macro targets, custom package traits and dependency overrides can require the full development toolchain. Package manifests must describe a stable graph from their declared inputs.
-
-Rapid generates neither signing credentials nor a distributable archive. The device build path produces unsigned output only. Debug symbols, indexing, previews and intent metadata extraction are outside this driver's build contract. Confirm your app's resources, extensions and behavior against an independent build before relying on it.
-
-## Cache behavior
-
-The default output directory is `.build/rapid` under the project. It contains local compiler state and a separately published app. Repeated builds validate the inputs, cached app and installed copy in the products directory. Unmanaged products and edits to a published app stop publication. A failed compilation keeps diagnostics under `Rapid.noindex/entries/diagnostics`.
-
-If a local cache entry is damaged, repeat the build with `--repair`. Rapid moves the old entries into a separate quarantine directory and rebuilds from source. The JSON result prints that directory. This preserves the existing app until the replacement is ready. It does not authorize replacing an externally edited app.
-
-A changed source can stop recompilation at a module boundary if the compiler emits the same importable interface and generated headers. Extension links may be reused when every input in the ordered link closure matches. Every build starts with a disposable work directory at a stable path. A lock protects compiler records that refer to it.
-
-Keep the output directory private. Anyone who controls a local build cache can supply executable code. Build only trusted checkouts.
+No license file has been selected yet—check back before redistributing or using in production.
