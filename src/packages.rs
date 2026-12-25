@@ -280,7 +280,7 @@ impl Packages {
             loaded: AtomicUsize::new(0),
         };
         let pool = rayon::ThreadPoolBuilder::new()
-            .num_threads(args.jobs.min(12))
+            .num_threads(args.jobs)
             .build()?;
         pool.install(|| {
             wanted

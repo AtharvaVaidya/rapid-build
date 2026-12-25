@@ -297,10 +297,154 @@ fn app(b: &Build, e: &Entry, dir: &Path) -> Result<()> {
     }
     bundle::store(&dest, &props)
 }
+fn tree_has_catalog(p: &Path, omit: &BTreeSet<PathBuf>) -> bool {
+    if omit.contains(p) {
+        return false;
+    }
+    let Ok(name) = child(p) else { return false };
+    if name.starts_with('.') || p.is_symlink() {
+        return false;
+    }
+    let ext = p.extension().and_then(|s| s.to_str()).unwrap_or("");
+    if matches!(ext, "xcassets" | "icon") {
+        return true;
+    }
+    if matches!(ext, "lproj" | "bundle") {
+        return false;
+    }
+    if p.is_dir()
+        && let Ok(items) = listing(p)
+    {
+        return items.iter().any(|it| tree_has_catalog(it, omit));
+    }
+    false
+}
+
+pub fn has_catalog(b: &Build, name: &str) -> bool {
+    if let Some(n) = b.g.nodes.get(name) {
+        if n.language != Language::Swift {
+            return false;
+        }
+        n.resources
+            .iter()
+            .any(|(p, mode)| mode != "copy" && tree_has_catalog(p, &n.excludes))
+    } else if let Ok(e) = b.entry(name) {
+        let empty = BTreeSet::new();
+        e.resources.iter().any(|p| tree_has_catalog(p, &empty))
+    } else {
+        false
+    }
+}
+
+pub fn has_resource_work(b: &Build, name: &str) -> bool {
+    if let Some(n) = b.g.nodes.get(name) {
+        n.language == Language::Binary || !n.resources.is_empty()
+    } else {
+        true
+    }
+}
+
+pub fn emit_accessor_only(b: &Build, name: &str) -> Result<()> {
+    let dir = b.resource(name).join("generated");
+    fs::create_dir_all(&dir)?;
+    if let Some(n) = b.g.nodes.get(name)
+        && n.language != Language::Binary
+        && !n.resources.is_empty()
+    {
+        accessor::emit(n, &dir)?;
+    }
+    Ok(())
+}
+
+pub fn resource_slot(b: &Build, name: &str) -> Result<Option<reuse::Slot>> {
+    if b.a.reuse {
+        cached_resources(b, name)
+    } else {
+        Ok(None)
+    }
+}
+
+pub fn prepare_uncached(
+    b: &Build,
+    name: &str,
+    dir: &Path,
+    slot: Option<&reuse::Slot>,
+) -> Result<()> {
+    stage(b, name, dir)?;
+    if let Some(slot) = slot {
+        slot.stage(b, &[dir.to_path_buf()])?;
+    }
+    Ok(())
+}
+
+pub fn try_restore_resource(
+    b: &Build,
+    name: &str,
+    dir: &Path,
+    slot: Option<&reuse::Slot>,
+) -> Result<bool> {
+    let Some(slot) = slot else {
+        return Ok(false);
+    };
+    let dest = dir.to_path_buf();
+    if dest.try_exists()? {
+        let tmp = file::unique(&b.work.join("restore"), &format!("res-{name}"));
+        fs::create_dir_all(tmp.parent().unwrap())?;
+        if slot.restore_into(b, &tmp)? {
+            let old = file::unique(&b.work.join("retired"), &format!("res-{name}"));
+            fs::create_dir_all(old.parent().unwrap())?;
+            fs::rename(&dest, &old)?;
+            fs::rename(&tmp, &dest)?;
+            return Ok(true);
+        }
+        return Ok(false);
+    }
+    slot.restore(b, std::slice::from_ref(&dest))
+}
+
+pub fn skeleton_key(b: &Build, res_keys: &Map<String>) -> Result<String> {
+    let meta = json!({
+        "entries": b.p.entries.iter().map(|e| json!({
+            "name": e.name, "path": e.path, "extension": e.extension
+        })).collect::<Vec<_>>(),
+        "nodes": b.g.nodes.iter().filter(|(_, n)| !n.resources.is_empty() || n.language == Language::Binary).map(|(k, n)| json!({
+            "name": k, "bundle": n.bundle, "lang": n.language
+        })).collect::<Vec<_>>(),
+    });
+    hash((&b.t.identity, &b.p.task, &b.a.root, meta, res_keys))
+}
+
+pub fn restore_skeleton(b: &Build, skel_key: &str) -> Result<bool> {
+    if !b.a.reuse {
+        return Ok(false);
+    }
+    let slot = reuse::Slot::new(format!("skeleton.{}", b.p.task), skel_key)?;
+    if !b.app.try_exists()? && slot.restore_into(b, &b.app)? {
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+pub fn assemble_and_stage(b: &Build, skel_key: &str) -> Result<()> {
+    assemble(b)?;
+    if b.a.reuse {
+        let slot = reuse::Slot::new(format!("skeleton.{}", b.p.task), skel_key)?;
+        slot.stage(b, std::slice::from_ref(&b.app))?;
+    }
+    Ok(())
+}
+
 fn package(b: &Build, n: &Node, dir: &Path) -> Result<()> {
     let dest = dir.join("bundle");
+    if dest.try_exists()? {
+        fs::remove_dir_all(&dest)?;
+    }
     fs::create_dir(&dest)?;
-    accessor::emit(n, &dir.join("generated"))?;
+    let acc_swift = dir.join("generated/resource_bundle_accessor.swift");
+    let acc_m = dir.join("generated/resource_bundle_accessor.m");
+    if !acc_swift.is_file() && !acc_m.is_file() {
+        accessor::emit(n, &dir.join("generated"))?;
+    }
     let locale = b.pack.docs[&n.owner]["defaultLocalization"].as_str();
     let mut props = json!({"CFBundleIdentifier":format!("{}.{}.resources",n.owner,n.name),"CFBundleName":n.bundle,
         "UIDeviceFamily":[1,2],"CFBundleSupportedPlatforms":[family(b.a.device)],"CFBundlePackageType":"BNDL",
@@ -498,9 +642,10 @@ fn cached_resources(b: &Build, name: &str) -> Result<Option<reuse::Slot>> {
         }
         hash(e)?
     };
+    let use_cache = b.a.reuse && !b.a.cold && !b.a.repair;
     let files = sources
         .into_iter()
-        .map(|p| Ok((tree::outputs(&p)?, p)))
+        .map(|p| Ok((b.gen_cache.outputs(&p, use_cache)?, p)))
         .collect::<Result<Vec<_>>>()?;
     Ok(Some(reuse::Slot::new(
         format!("resources.{name}"),
@@ -509,14 +654,17 @@ fn cached_resources(b: &Build, name: &str) -> Result<Option<reuse::Slot>> {
             &b.a.root,
             &b.work,
             &b.p.region,
-            &b.p.config,
-            &b.p.task,
+            &b.p.config["sourceKey"],
+            &b.p.config["canonicalSources"],
+            &b.p.config["unifySimDebugTarget"],
+            &b.p.config["simulatorLayout"],
             plan,
             files,
         ),
     )?))
 }
 
+#[allow(dead_code)]
 pub fn prepare(b: &Build, name: &str, dir: &Path) -> Result<bool> {
     let Some(slot) = (if b.a.reuse {
         cached_resources(b, name)?

@@ -156,11 +156,14 @@ fn c_imports(b: &Build, k: &str, maps: &Map<PathBuf>, objc: bool) -> Result<Vec<
 pub fn swift(b: &Build, k: &str, maps: &Map<PathBuf>) -> Result<Vec<String>> {
     let t = b.t;
     let (deployment, settings) = if let Some(n) = b.g.nodes.get(k) {
-        (n.minimum.as_str(), swift_settings(n)?)
+        (
+            b.t.target_for_build(b, n.minimum.as_str())?,
+            swift_settings(n)?,
+        )
     } else {
         let e = b.entry(k)?;
         (
-            e.settings["IPHONEOS_DEPLOYMENT_TARGET"].as_str(),
+            b.t.target_for_build(b, e.settings["IPHONEOS_DEPLOYMENT_TARGET"].as_str())?,
             target_settings(e),
         )
     };
@@ -170,7 +173,7 @@ pub fn swift(b: &Build, k: &str, maps: &Map<PathBuf>) -> Result<Vec<String>> {
         "-c",
         "{sources}",
         "-target",
-        t.target(deployment)?,
+        deployment,
         "-Xllvm",
         "-aarch64-use-tbi",
         "-enable-objc-interop",
@@ -252,7 +255,7 @@ pub fn clang(b: &Build, n: &Node, ext: &str, maps: &Map<PathBuf>) -> Result<Vec<
     let mut cmd = args![
         text(&t.bin.join("clang")),
         "-target",
-        t.target(&n.minimum)?,
+        t.target_for_build(b, &n.minimum)?,
         "-isysroot",
         text(&t.sdk)
     ];
@@ -336,7 +339,12 @@ pub fn linker(b: &Build, e: &Entry, list: &Path, dest: &Path) -> Result<Vec<Stri
         }
     }
     let t = b.t;
-    let dedup = if t.release { "" } else { ",-no_deduplicate" };
+    let dedup = if t.release { "" } else { "-no_deduplicate," };
+    let strip = if !t.device && !t.release && b.p.config["skipDeadStripDebug"] == true {
+        ""
+    } else {
+        "-dead_strip,"
+    };
     let mut cmd = args![
         text(&t.bin.join("clang")),
         "-Xlinker",
@@ -350,7 +358,7 @@ pub fn linker(b: &Build, e: &Entry, list: &Path, dest: &Path) -> Result<Vec<Stri
         format!("-L{}", text(&b.products)),
         "-filelist",
         text(list),
-        format!("-Wl,-dead_strip{dedup},-objc_abi_version,2,-x,-S,-objc_stubs_small"),
+        format!("-Wl,{strip}{dedup}-objc_abi_version,2,-x,-S,-objc_stubs_small"),
         "-fobjc-link-runtime",
         format!("-L{}", text(&t.lib.join(&t.name))),
         "-L/usr/lib/swift"

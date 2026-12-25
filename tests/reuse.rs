@@ -16,14 +16,17 @@ impl Drop for Fixture {
 }
 impl Fixture {
     fn new() -> Self {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
         let stamp = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
+        let seq = NEXT.fetch_add(1, Ordering::Relaxed);
         let root = env::temp_dir()
             .canonicalize()
             .unwrap()
-            .join(format!("reuse-{}-{stamp}", std::process::id()));
+            .join(format!("reuse-{}-{stamp}-{seq}", std::process::id()));
         fs::create_dir(&root).unwrap();
         let fixture = Self(root);
         for name in ["project", "home", "temp"] {
@@ -99,7 +102,8 @@ fn verified_dependency_reuse() {
     assert_eq!(first["dependencies_cache"]["reused"], json!([]));
     let (warm, bytes) = f.run(true);
     assert_eq!(bytes, original);
-    assert_eq!(warm["compiled_units"], json!(["Counter"]));
+    assert_eq!(warm["cache"], json!("product"));
+    assert_eq!(warm["compiled_units"], json!([]));
     assert_eq!(warm["dependencies_cache"]["generated_imports"], 0);
 
     let src = f.0.join("project/Library/Sources");
@@ -123,9 +127,13 @@ fn verified_dependency_reuse() {
     assert_eq!(changed["dependencies_cache"]["reused"], json!([]));
     assert_ne!(last, next);
     assert_eq!(last, f.run(false).1);
-    let object =
-        f.0.join("repeat/Rapid.noindex/entries/reuse-v1/unit.Model/data/0");
-    fs::write(object, b"broken").unwrap();
+    let slot_dir = f.0.join("repeat/Rapid.noindex/entries/reuse-v1/unit.Model");
+    for entry in fs::read_dir(&slot_dir).unwrap() {
+        let object = entry.unwrap().path().join("data/0");
+        fs::write(object, b"broken").unwrap();
+    }
+    // Touch a leaf consumer so whole-product cache misses and unit.Model is consulted.
+    fs::write(&title, initial.replace("Total", "BrokenCheck")).unwrap();
     let bad = f.build(true);
     assert!(!bad.status.success());
     assert!(String::from_utf8_lossy(&bad.stderr).contains("Damaged dependency entry"));

@@ -19,6 +19,8 @@ pub struct Unit {
     pub parts: usize,
     pub weights: Vec<u64>,
     pub primary: bool,
+    pub combined_abi_sound: bool,
+    pub wmo_threads: usize,
 }
 pub struct Compiler<'a, 'b> {
     pub b: &'a Build<'b>,
@@ -160,7 +162,11 @@ impl<'a, 'b> Compiler<'a, 'b> {
                 "GeneratedAssetSymbols.swift",
             ] {
                 let path = b.generated(k).join(extra);
-                if path.is_file() {
+                if path.is_file()
+                    || (extra == "GeneratedAssetSymbols.swift"
+                        && lang == Language::Swift
+                        && assets::has_catalog(b, k))
+                {
                     files.push(path)
                 }
             }
@@ -169,8 +175,13 @@ impl<'a, 'b> Compiler<'a, 'b> {
             let mut weights = vec![];
             let incremental = debug && config.many("incremental")?.iter().any(|v| v == k);
             let fixed = incremental && !config["incrementalBatches"][k].is_null();
+            let generated_sym = b.generated(k).join("GeneratedAssetSymbols.swift");
             for path in &files {
-                let size = path.metadata()?.len();
+                let size = if path == &generated_sym {
+                    0
+                } else {
+                    path.metadata().map(|m| m.len()).unwrap_or(0)
+                };
                 let scale = if let Ok(rel) = path.strip_prefix(&b.a.root) {
                     number(&config["sourceWeights"][text(rel)], 1, 1000)? as u64
                 } else {
@@ -213,6 +224,13 @@ impl<'a, 'b> Compiler<'a, 'b> {
             };
             let primary =
                 incremental || debug && config.many("primaryModules")?.iter().any(|s| s == k);
+            let combined_abi_sound = interface.is_some()
+                && groups.len() == 1
+                && !primary
+                && header.is_none()
+                && !b.a.device
+                && !b.a.release;
+            let wmo_threads = number(&config["wmoThreads"], 3, 16)?.min(b.a.jobs.max(1));
             units.insert(
                 k.into(),
                 Unit {
@@ -227,6 +245,8 @@ impl<'a, 'b> Compiler<'a, 'b> {
                     parts,
                     weights,
                     primary,
+                    combined_abi_sound,
+                    wmo_threads,
                 },
             );
         }
@@ -245,7 +265,11 @@ impl<'a, 'b> Compiler<'a, 'b> {
             SwiftJob::Objects(i, combined) => {
                 let group = &u.groups[i];
                 if group.len() == u.sources.len() && !u.primary {
-                    extra.extend(args!["-whole-module-optimization", "-num-threads", "3"])
+                    extra.extend(args![
+                        "-whole-module-optimization",
+                        "-num-threads",
+                        u.wmo_threads.to_string()
+                    ])
                 } else {
                     for &index in group {
                         selected[index] = true
@@ -352,25 +376,67 @@ impl<'a, 'b> Compiler<'a, 'b> {
         fs::remove_dir(dest)?;
         Ok(())
     }
-    pub fn execute(&self, report: &mut Value, reused: &Set) -> Result<()> {
+    pub fn execute(
+        &self,
+        report: &mut Value,
+        deps: &mut dependencies::Dependencies,
+        res_missing: &Map<Option<reuse::Slot>>,
+    ) -> Result<()> {
         let b = self.b;
+        let reused = &deps.hits;
         let mut tasks = Tasks::new();
+        // Schedule missed resource tasks (actool / binary frameworks) in parallel with compile!
+        for (res_name, slot_opt) in res_missing {
+            let rn = res_name.as_str();
+            let dir = b.resource(rn);
+            let slot_ref = slot_opt.as_ref();
+            let weight = if assets::has_catalog(b, rn) { 140 } else { 110 };
+            tasks.insert(
+                format!("res:{rn}"),
+                Task::new(vec![], weight, move || {
+                    assets::prepare_uncached(b, rn, &dir, slot_ref)?;
+                    if b.g
+                        .nodes
+                        .get(rn)
+                        .is_some_and(|node| node.language == Language::Binary)
+                    {
+                        let dst = b.products.join(format!("{rn}.framework"));
+                        if !dst.try_exists()? {
+                            file::clone_tree(&dir.join("input"), &dst)?;
+                        }
+                    }
+                    Ok(())
+                }),
+            );
+        }
         for (name, u) in &self.units {
             if reused.contains(name) {
                 continue;
             }
             let k = name.as_str();
-            let before = b.g.closure[k]
+            let mut before: Vec<String> = b.g.closure[k]
                 .iter()
                 .filter(|s| self.units.contains_key(*s) && !reused.contains(*s))
                 .map(|s| format!("api:{s}"))
-                .collect::<Vec<_>>();
-            let combined = u.interface.is_some()
-                && u.groups.len() == 1
-                && !u.primary
-                && u.header.is_none()
-                && !b.a.device
-                && !b.a.release;
+                .collect();
+            if res_missing.contains_key(k)
+                && (assets::has_catalog(b, k)
+                    || (u.lang == Language::Clang
+                        && b.g.nodes.get(k).is_some_and(|n| !n.resources.is_empty())))
+            {
+                before.push(format!("res:{k}"));
+            }
+            for dep in &b.g.closure[k] {
+                if res_missing.contains_key(dep)
+                    && b.g
+                        .nodes
+                        .get(dep)
+                        .is_some_and(|n| n.language == Language::Binary)
+                {
+                    before.push(format!("res:{dep}"));
+                }
+            }
+            let combined = u.combined_abi_sound;
             let cost = 24 + u.weights.iter().sum::<u64>() / 60000;
             let mut needed = before.clone();
             if u.parts > 1 {
@@ -399,7 +465,7 @@ impl<'a, 'b> Compiler<'a, 'b> {
                             } else {
                                 SwiftJob::Interface
                             },
-                        )?
+                        )?;
                     }
                     Ok(())
                 }),
@@ -407,7 +473,7 @@ impl<'a, 'b> Compiler<'a, 'b> {
             if !combined {
                 for (i, group) in u.groups.iter().enumerate() {
                     let weight = if u.lang == Language::Clang {
-                        1 + group.len() as u64 / 3
+                        60 + group.len() as u64 * 4
                     } else {
                         10 + (group.iter().map(|&j| u.weights[j]).sum::<u64>() / 12000).min(85)
                     };
@@ -428,21 +494,32 @@ impl<'a, 'b> Compiler<'a, 'b> {
         report["compiled_units"] = json!(
             self.units
                 .keys()
-                .filter(|k| !reused.contains(*k))
+                .filter(|k| !deps.all_hits.contains(*k))
                 .collect::<Vec<_>>()
         );
         report["source_count"] = json!(self.units.values().map(|u| u.files.len()).sum::<usize>());
         Ok(())
     }
-    pub fn link(&self, e: &project::Entry) -> Result<()> {
+    pub fn link(&self, e: &project::Entry, deps: &dependencies::Dependencies) -> Result<()> {
         let b = self.b;
         let listing = b.work.join(format!("{}.link", e.name));
-        let keys = std::iter::once(&e.name)
+        let keys: Vec<&String> = std::iter::once(&e.name)
             .chain(&b.g.entries[&e.name])
-            .filter(|n| self.units.contains_key(*n));
+            .filter(|n| self.units.contains_key(*n))
+            .collect();
+        let outputs_for = |k: &String| -> &[PathBuf] {
+            deps.resolved_outputs
+                .get(k)
+                .map(Vec::as_slice)
+                .unwrap_or(&self.units[k].outputs)
+        };
+        let mut extra_frameworks: Vec<PathBuf> = Vec::new();
+        let use_dylib =
+            !b.a.device && !b.a.release && !e.extension && b.p.config["dynamicDeps"] == true;
         if b.a.device {
             let files = keys
-                .flat_map(|k| {
+                .iter()
+                .flat_map(|&k| {
                     if k == &e.name {
                         self.units[k].outputs.clone()
                     } else {
@@ -451,19 +528,118 @@ impl<'a, 'b> Compiler<'a, 'b> {
                 })
                 .collect::<Vec<_>>();
             list(&listing, files.iter())?;
+        } else if use_dylib {
+            let (ext_keys, local_keys): (Vec<_>, Vec<_>) = keys.into_iter().partition(|k| {
+                k.as_str() != e.name
+                    && b.g
+                        .nodes
+                        .get(k.as_str())
+                        .is_some_and(|n| b.pack.pins.contains_key(&n.owner))
+            });
+            if !ext_keys.is_empty() {
+                let ext_list = b.work.join("ext-deps.list");
+                list(
+                    &ext_list,
+                    ext_keys.iter().flat_map(|k| outputs_for(k).iter()),
+                )?;
+                let ext_key_material: Vec<_> = ext_keys
+                    .iter()
+                    .map(|k| (k.as_str(), deps.inputs.get(k.as_str()).map(String::as_str)))
+                    .collect();
+                let slot =
+                    reuse::Slot::new("dylib.ext".into(), (&deps.context, &ext_key_material))?;
+                let cached = if b.a.reuse {
+                    slot.resolve_local_data(b, 1)?.map(|d| d.join("0"))
+                } else {
+                    None
+                };
+                let dylib_path = if let Some(p) = cached {
+                    p
+                } else {
+                    let tmp_out = b.work.join("RapidDeps.dylib");
+                    let mut cmd = args![
+                        text(&b.t.bin.join("clang")),
+                        "-dynamiclib",
+                        "-Xlinker",
+                        "-reproducible",
+                        "-target",
+                        b.t.target(&e.settings["IPHONEOS_DEPLOYMENT_TARGET"])?,
+                        "-isysroot",
+                        text(&b.t.sdk),
+                        "-O0",
+                        format!("-F{}", text(&b.products)),
+                        format!("-L{}", text(&b.products)),
+                        "-filelist",
+                        text(&ext_list),
+                        "-Wl,-objc_abi_version,2,-all_load,-undefined,dynamic_lookup",
+                        "-fobjc-link-runtime",
+                        format!("-L{}", text(&b.t.lib.join(&b.t.name))),
+                        "-L/usr/lib/swift",
+                        "-install_name",
+                        "@rpath/RapidDeps.dylib",
+                        "-o",
+                        text(&tmp_out)
+                    ];
+                    let mut frameworks = Set::new();
+                    let mut libs = Set::new();
+                    for k in &ext_keys {
+                        let n = &b.g.nodes[*k];
+                        for (key, v) in n.flags("linker") {
+                            match key.as_str() {
+                                "linkedFramework" => {
+                                    frameworks.insert(v.string()?.to_owned());
+                                }
+                                "linkedLibrary" => {
+                                    libs.insert(v.string()?.to_owned());
+                                }
+                                _ => (),
+                            }
+                        }
+                    }
+                    for f in &b.g.entries[&e.name] {
+                        let n = &b.g.nodes[f];
+                        if n.language == Language::Binary {
+                            frameworks.insert(f.clone());
+                        }
+                    }
+                    for f in frameworks {
+                        cmd.extend(args!["-framework", f]);
+                    }
+                    for l in libs {
+                        cmd.push(format!("-l{l}"));
+                    }
+                    b.t.run("RapidDeps.dylib", &cmd, &b.a.root)?;
+                    if b.a.reuse {
+                        slot.stage_external(b, &tmp_out)?
+                    } else {
+                        tmp_out
+                    }
+                };
+                let fw_dir = b.app.join("Frameworks");
+                fs::create_dir_all(&fw_dir)?;
+                let embedded = fw_dir.join("RapidDeps.dylib");
+                if !embedded.try_exists()? {
+                    file::clone_tree(&dylib_path, &embedded)?;
+                }
+                extra_frameworks.push(dylib_path);
+            }
+            list(
+                &listing,
+                local_keys.iter().flat_map(|k| outputs_for(k).iter()),
+            )?;
         } else {
-            list(&listing, keys.flat_map(|k| self.units[k].outputs.iter()))?
+            list(&listing, keys.iter().flat_map(|k| outputs_for(k).iter()))?;
         }
         let dest = b.app.join(&e.path).join(&e.name);
         require!(
             !dest.try_exists()? && !dest.is_symlink(),
             "Unexpected executable in resource bundle"
         );
-        b.t.run(
-            &format!("{}.link", e.name),
-            &flags::linker(b, e, &listing, &dest)?,
-            &b.a.root,
-        )?;
+        let mut cmd = flags::linker(b, e, &listing, &dest)?;
+        if let Some(dylib) = extra_frameworks.first() {
+            cmd.push(text(dylib).to_owned());
+        }
+        b.t.run(&format!("{}.link", e.name), &cmd, &b.a.root)?;
         require!(
             dest.symlink_metadata()?.is_file(),
             "Invalid linked executable"

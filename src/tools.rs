@@ -254,6 +254,21 @@ impl Tools {
         let suffix = if self.device { "" } else { "-simulator" };
         Ok(format!("arm64-{vendor}-ios{v}{suffix}"))
     }
+    pub fn target_for_build(&self, b: &assembly::Build, minimum: &str) -> Result<String> {
+        let mut eff = self.minimum(minimum)?.to_owned();
+        if !self.device
+            && !self.release
+            && b.p.config["unifySimDebugTarget"] == true
+            && let Some(app_entry) = b.p.entries.iter().find(|e| !e.extension)
+            && let Some(app_min) = app_entry.settings.get("IPHONEOS_DEPLOYMENT_TARGET")
+            && version(app_min)? > version(&eff)?
+        {
+            eff = app_min.clone();
+        }
+        let vendor = self.triple.field("LLVMTargetTripleVendor")?;
+        let suffix = if self.device { "" } else { "-simulator" };
+        Ok(format!("arm64-{vendor}-ios{eff}{suffix}"))
+    }
     pub fn sdk_modules(&self) -> Result<Vec<Value>> {
         let mut mods = vec![];
         let root = self

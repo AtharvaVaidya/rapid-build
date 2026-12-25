@@ -142,10 +142,10 @@ static int visit(Node *parent) {
             if (name[length - 1] || memchr(name, 0, length - 1) || memchr(name, '/', length) ||
                 !strcmp(name, ".") || !strcmp(name, "..")) goto invalid;
             position += row->length;
-            if (source && source_ignored(name)) continue;
-            if (source && row->type == VREG) observe(&parent->latest, row->changed);
-            if (!source && depth == 0 && strcmp(name, "checkouts") && strcmp(name, "artifacts")) continue;
-            if (!source && depth == 0 && row->type != VDIR) goto invalid;
+            if (source == 1 && source_ignored(name)) continue;
+            if (source == 1 && row->type == VREG) observe(&parent->latest, row->changed);
+            if (source == 0 && depth == 0 && strcmp(name, "checkouts") && strcmp(name, "artifacts")) continue;
+            if (source == 0 && depth == 0 && row->type != VDIR) goto invalid;
             CC_SHA256_Update(&hash, &depth, sizeof(depth));
             CC_SHA256_Update(&hash, name, (CC_LONG)length);
             CC_SHA256_Update(&hash, &row->device, (CC_LONG)(fixed - offsetof(Entry, device)));
@@ -185,14 +185,14 @@ static int finish(Node *node, CC_SHA256_CTX *hash) {
     while (child) {
         Node *next = child->next;
         if (!finish(child, hash)) ok = 0;
-        if (node->pool->source) observe(&node->latest, child->latest);
+        if (node->pool->source == 1) observe(&node->latest, child->latest);
         free(child);
         child = next;
     }
     return ok;
 }
 
-static int tree_generation(const char *root, uint8_t result[32], struct timespec *latest) {
+static int tree_generation(const char *root, int mode, uint8_t result[32], struct timespec *latest) {
     int fd = open(root, O_RDONLY | O_CLOEXEC | O_DIRECTORY | O_NOFOLLOW);
     if (fd < 0) return 0;
     struct statfs fs;
@@ -206,7 +206,7 @@ static int tree_generation(const char *root, uint8_t result[32], struct timespec
         CC_SHA256_Update(&hash, &st.st_ino, sizeof(st.st_ino));
         Pool pool = {
             .group = dispatch_group_create(), .volume = st.st_dev,
-            .source = latest != NULL, .slots = pendingLimit, .directories = 0
+            .source = mode, .slots = pendingLimit, .directories = 0
         };
         Node node = {.pool = &pool, .fd = fd};
         node.valid = visit(&node);
@@ -219,11 +219,15 @@ static int tree_generation(const char *root, uint8_t result[32], struct timespec
 }
 
 int package_generation(const char *root, uint8_t result[32]) {
-    return tree_generation(root, result, NULL);
+    return tree_generation(root, 0, result, NULL);
 }
 
 int source_generation(const char *root, uint8_t result[32], struct timespec *latest) {
-    return latest && tree_generation(root, result, latest);
+    return latest && tree_generation(root, 1, result, latest);
+}
+
+int output_generation(const char *root, uint8_t result[32]) {
+    return tree_generation(root, 2, result, NULL);
 }
 
 int confine_restore(const char *profile) {

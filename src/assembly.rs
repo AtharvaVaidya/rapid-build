@@ -19,6 +19,8 @@ pub struct Build<'a> {
     pub app: PathBuf,
     pub pcm: PathBuf,
     pub sdk_map: PathBuf,
+    pub gen_cache: tree::GenCache,
+    pub verified_slots: reuse::VerifiedSlots,
 }
 impl Build<'_> {
     pub fn resource(&self, k: &str) -> PathBuf {
@@ -42,25 +44,55 @@ impl Build<'_> {
             .map(String::as_str)
             .collect()
     }
-    fn stage(&self, k: &str) -> Result<bool> {
-        let path = self.resource(k);
-        let reused = assets::prepare(self, k, &path)?;
-        if self
-            .g
-            .nodes
-            .get(k)
-            .is_some_and(|n| n.language == Language::Binary)
-        {
-            file::clone_tree(
-                &path.join("input"),
-                &self.products.join(format!("{k}.framework")),
-            )?;
-        }
-        Ok(reused)
+    fn product_dest(&self) -> Result<(String, PathBuf, PathBuf)> {
+        let folder = format!("{}-{}", self.a.conf(), self.a.sdk());
+        let dest = inside(
+            &self.a.data,
+            Path::new("Build/Products")
+                .join(&folder)
+                .join(child(&self.app)?),
+        )?;
+        let marker = self
+            .a
+            .data
+            .join("Rapid.noindex")
+            .join(format!("{folder}-{}.json", child(&self.app)?));
+        Ok((folder, dest, marker))
     }
     fn execute(&self, report: &mut Value) -> Result<()> {
         let start = Instant::now();
-        let inputs = tree::capture(self.a, self.p, self.pack)?;
+        let inputs = tree::capture(self.a, self.p, self.pack, Some(&self.gen_cache))?;
+        let key = hash((&self.t.identity, &inputs, &self.pack.mirror, &self.p.task))?;
+
+        // A1: Whole-product fast hit (no edit since last published build).
+        if self.a.reuse && !self.a.cold && !self.a.repair {
+            let (_, dest, marker) = self.product_dest()?;
+            if dest.try_exists()?
+                && marker.is_file()
+                && !marker.is_symlink()
+                && let Ok(record) = read::<Value>(&marker)
+                && record["key"] == key.as_str()
+                && let Some(g) = tree::gen_output(&dest)
+                && record["dest_gen"] == g.as_str()
+            {
+                self.gen_cache.save(&self.t.state);
+                report["product"] = json!(dest);
+                report["key"] = json!(key);
+                report["destination"] = json!(if self.a.device { "device" } else { "simulator" });
+                report["configuration"] = json!(self.a.conf());
+                report["cold"] = json!(self.a.cold);
+                report["cache"] = json!("product");
+                report["compiled_units"] = json!([]);
+                report["resources_reused"] = json!([]);
+                report["dependencies_cache"] = json!({
+                    "product_hit": true,
+                    "generated_imports": 0,
+                    "seconds": start.elapsed().as_secs_f64()
+                });
+                return Ok(());
+            }
+        }
+
         if !self.a.reuse {
             fs::create_dir(&self.pcm)?;
         }
@@ -68,19 +100,92 @@ impl Build<'_> {
             fs::create_dir(dir)?
         }
         save(&self.sdk_map, self.t.sdk_modules()?)?;
-        let restored = self
-            .names()
-            .into_par_iter()
-            .map(|n| Ok(self.stage(n)?.then_some(n)))
+
+        // B1: Emit pure-Rust SwiftPM resource accessors upfront, then compute resource
+        // slots and restore ONLY cached hits. Missed resource tasks (actool / binary)
+        // run inside `jobs::schedule` in parallel with compilation!
+        let names = self.names();
+        let res_prep = names
+            .par_iter()
+            .map(|&n| {
+                assets::emit_accessor_only(self, n)?;
+                let slot = assets::resource_slot(self, n)?;
+                let rk = slot.as_ref().map(|s| s.key.clone()).unwrap_or_default();
+                let restored =
+                    assets::try_restore_resource(self, n, &self.resource(n), slot.as_ref())?;
+                if restored
+                    && self
+                        .g
+                        .nodes
+                        .get(n)
+                        .is_some_and(|node| node.language == Language::Binary)
+                {
+                    file::clone_tree(
+                        &self.resource(n).join("input"),
+                        &self.products.join(format!("{n}.framework")),
+                    )?;
+                }
+                Ok((n.to_owned(), rk, restored, slot))
+            })
             .collect::<Result<Vec<_>>>()?;
-        report["resources_reused"] = json!(restored.into_iter().flatten().collect::<Vec<_>>());
-        assets::assemble(self)?;
+
+        let mut res_keys = Map::new();
+        let mut res_reused = Vec::new();
+        let mut res_missing = Map::new();
+        for (n, rk, restored, slot) in res_prep {
+            if !rk.is_empty() {
+                res_keys.insert(n.clone(), rk);
+            }
+            if restored {
+                res_reused.push(n);
+            } else if assets::has_resource_work(self, &n) {
+                res_missing.insert(n, slot);
+            }
+        }
+        report["resources_reused"] = json!(res_reused);
+
+        // A2c: Try restoring cached pre-assembled .app skeleton upfront if all resources hit!
+        let skel_key = assets::skeleton_key(self, &res_keys)?;
+        let skeleton_hit = res_missing.is_empty() && assets::restore_skeleton(self, &skel_key)?;
         report["resources"] = json!(start.elapsed().as_secs_f64());
+
         let compiler = compile::Compiler::plan(self)?;
-        let deps = dependencies::Dependencies::open(&compiler, report)?;
+        let mut deps = dependencies::Dependencies::open(&compiler, &res_keys, report)?;
         let t = Instant::now();
-        compiler.execute(report, &deps.hits)?;
+        compiler.execute(report, &mut deps, &res_missing)?;
         report["compile"] = json!(t.elapsed().as_secs_f64());
+
+        // Copy binary framework inputs for any binary resource that was built during execute.
+        for n in res_missing.keys() {
+            if self
+                .g
+                .nodes
+                .get(n.as_str())
+                .is_some_and(|node| node.language == Language::Binary)
+            {
+                let dst = self.products.join(format!("{n}.framework"));
+                if !dst.try_exists()? {
+                    file::clone_tree(&self.resource(n).join("input"), &dst)?;
+                }
+            }
+        }
+
+        // Assemble .app skeleton if not restored from cache (after all res:* finished).
+        let t = Instant::now();
+        if !skeleton_hit {
+            assets::assemble_and_stage(self, &skel_key)
+                .map_err(|e| format!("assemble_and_stage: {e}"))?;
+        }
+        // Now that `b.app` exists, restore any cached extension executables.
+        for (src, dest) in &deps.pending_ext_exes {
+            if !dest.try_exists()? {
+                fs::create_dir_all(dest.parent().unwrap())?;
+                file::clone_tree(src, dest)?;
+            }
+        }
+        report["assemble"] = json!(t.elapsed().as_secs_f64());
+        report["skeleton_hit"] = json!(skeleton_hit);
+
         let t = Instant::now();
         if self.a.device {
             compiler
@@ -93,23 +198,29 @@ impl Build<'_> {
         self.p
             .entries
             .par_iter()
-            .filter(|e| !deps.hits.contains(&e.name))
-            .try_for_each(|e| compiler.link(e))?;
+            .filter(|e| !deps.all_hits.contains(&e.name))
+            .try_for_each(|e| compiler.link(e, &deps))
+            .map_err(|e| format!("link: {e}"))?;
         report["link"] = json!(t.elapsed().as_secs_f64());
         let start = Instant::now();
-        deps.stage(self, report)?;
+        deps.stage(self, report)
+            .map_err(|e| format!("deps.stage: {e}"))?;
         report["cache_write"] = json!(start.elapsed().as_secs_f64());
         require!(
-            tree::capture(self.a, self.p, self.pack)? == inputs
+            tree::capture(self.a, self.p, self.pack, Some(&self.gen_cache))? == inputs
                 && tree::mirror(self.a)? == self.pack.mirror
                 && self.t.fingerprint()? == self.t.identity,
             "Build inputs changed"
         );
         if self.a.reuse {
-            reuse::publish(self)?;
+            reuse::publish(self).map_err(|e| format!("reuse::publish: {e}"))?;
+            self.gen_cache.save(&self.t.state);
+            self.verified_slots.save(&self.t.state);
         }
-        let key = hash((&self.t.identity, &inputs, &self.pack.mirror, &self.p.task))?;
-        report["product"] = json!(self.publish(&key)?);
+        report["product"] = json!(
+            self.publish(&key, skeleton_hit.then_some(skel_key.as_str()))
+                .map_err(|e| format!("app.publish: {e}"))?
+        );
         report["key"] = json!(key);
         report["destination"] = json!(if self.a.device { "device" } else { "simulator" });
         report["configuration"] = json!(self.a.conf());
@@ -117,20 +228,10 @@ impl Build<'_> {
         report["cache"] = json!("miss");
         Ok(())
     }
-    pub fn publish(&self, key: &str) -> Result<PathBuf> {
-        let folder = format!("{}-{}", self.a.conf(), self.a.sdk());
-        let dest = inside(
-            &self.a.data,
-            Path::new("Build/Products")
-                .join(&folder)
-                .join(child(&self.app)?),
-        )?;
+    pub fn publish(&self, key: &str, skel_key: Option<&str>) -> Result<PathBuf> {
+        let (_, dest, marker) = self.product_dest()?;
         fs::create_dir_all(dest.parent().unwrap())?;
-        let marker = self
-            .a
-            .data
-            .join("Rapid.noindex")
-            .join(format!("{folder}-{}.json", child(&self.app)?));
+        let mut dest_gen = None;
         let prior = if dest.try_exists()? {
             require!(
                 marker.is_file() && !marker.is_symlink(),
@@ -138,21 +239,64 @@ impl Build<'_> {
                 dest.display()
             );
             let record: Value = read(&marker)?;
-            let observed = tree::outputs(&dest)?;
-            let old = if record["digest"] == observed {
-                record
+            let fast_match = self.a.reuse
+                && !self.a.cold
+                && !self.a.repair
+                && tree::gen_output(&dest).is_some_and(|g| {
+                    let ok = record["dest_gen"] == g.as_str();
+                    dest_gen = Some(g);
+                    ok
+                });
+            if fast_match {
+                Some(
+                    json!({"digest":record["digest"],"key":record.field("key")?,"dest_gen":record["dest_gen"]}),
+                )
             } else {
-                record["previous"].clone()
-            };
-            require!(
-                old["digest"] == observed,
-                "Published product was changed externally"
-            );
-            Some(json!({"digest":observed,"key":old.field("key")?}))
+                let observed = tree::outputs(&dest)?;
+                let old = if record["digest"] == observed {
+                    record
+                } else {
+                    record["previous"].clone()
+                };
+                require!(
+                    old["digest"] == observed,
+                    "Published product was changed externally"
+                );
+                Some(json!({"digest":observed,"key":old.field("key")?}))
+            }
         } else {
             None
         };
-        let current = json!({"digest":tree::outputs(&self.app)?,"key":key});
+        let app_gen = tree::gen_output(&self.app);
+        let app_digest = if let Some(sk) = skel_key
+            && self.a.reuse
+            && !self.a.cold
+            && !self.a.repair
+        {
+            let exes: Vec<_> = self
+                .p
+                .entries
+                .iter()
+                .map(|e| {
+                    let p = self.app.join(&e.path).join(&e.name);
+                    Ok((&e.name, digest(&file::contents(&p)?)))
+                })
+                .collect::<Result<_>>()?;
+            let dylib = self.app.join("Frameworks/RapidDeps.dylib");
+            let dylib_hash = if dylib.is_file() {
+                Some(digest(&file::contents(&dylib)?))
+            } else {
+                None
+            };
+            hash(("skel-v1", sk, exes, dylib_hash))?
+        } else {
+            self.gen_cache.outputs(&self.app, false)?
+        };
+        let _ = dest_gen;
+        let mut current = json!({"digest":app_digest,"key":key});
+        if let Some(g) = app_gen {
+            current["dest_gen"] = json!(g);
+        }
         let mut next = current.clone();
         if let Some(old) = prior.as_ref() {
             next["previous"] = old.clone()
@@ -211,6 +355,12 @@ pub fn build(
     fs::create_dir(&next)?;
     save(&owner, identity(&next)?)?;
     fs::rename(&next, &work)?;
+    let fast_local = a.reuse && !a.cold && !a.repair;
+    let pcm = if fast_local {
+        t.state.join("pcm-live")
+    } else {
+        work.join("pcm")
+    };
     let b = Build {
         a,
         t,
@@ -221,8 +371,10 @@ pub fn build(
         out: work.join("out"),
         imports: work.join("imports"),
         products: work.join("products"),
-        pcm: work.join("pcm"),
+        pcm,
         sdk_map: work.join("sdk.json"),
+        gen_cache: tree::GenCache::load(&t.state, fast_local),
+        verified_slots: reuse::VerifiedSlots::load(&t.state, fast_local),
         work,
     };
     let result = b.execute(report);

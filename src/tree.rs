@@ -7,6 +7,12 @@ use std::{
 };
 unsafe extern "C" {
     fn package_generation(root: *const libc::c_char, digest: *mut u8) -> i32;
+    fn source_generation(
+        root: *const libc::c_char,
+        digest: *mut u8,
+        latest: *mut libc::timespec,
+    ) -> i32;
+    fn output_generation(root: *const libc::c_char, digest: *mut u8) -> i32;
 }
 fn generation(root: &Path) -> Option<String> {
     let c = CString::new(root.as_os_str().as_bytes()).ok()?;
@@ -14,6 +20,93 @@ fn generation(root: &Path) -> Option<String> {
     // The reader returns zero on an unsupported filesystem or a partial result.
     (unsafe { package_generation(c.as_ptr(), output.as_mut_ptr()) } == 1)
         .then(|| file::hex(&output))
+}
+pub fn gen_source(root: &Path) -> Option<String> {
+    let c = CString::new(root.as_os_str().as_bytes()).ok()?;
+    let mut output = [0u8; 32];
+    let mut latest = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    (unsafe { source_generation(c.as_ptr(), output.as_mut_ptr(), &mut latest) } == 1)
+        .then(|| file::hex(&output))
+}
+pub fn gen_output(root: &Path) -> Option<String> {
+    let c = CString::new(root.as_os_str().as_bytes()).ok()?;
+    let mut output = [0u8; 32];
+    (unsafe { output_generation(c.as_ptr(), output.as_mut_ptr()) } == 1).then(|| file::hex(&output))
+}
+
+#[derive(Default)]
+pub struct GenCache {
+    entries: std::sync::Mutex<Map<(String, String)>>,
+    dirty: std::sync::atomic::AtomicBool,
+}
+impl GenCache {
+    pub fn load(state: &Path, enabled: bool) -> Self {
+        if !enabled {
+            return Self::default();
+        }
+        let path = state.join("gen-cache.json");
+        let entries = path
+            .try_exists()
+            .ok()
+            .filter(|&x| x)
+            .and_then(|_| read::<Map<(String, String)>>(&path).ok())
+            .unwrap_or_default();
+        Self {
+            entries: std::sync::Mutex::new(entries),
+            dirty: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+    pub fn save(&self, state: &Path) {
+        if !self.dirty.load(std::sync::atomic::Ordering::Relaxed) {
+            return;
+        }
+        if let Ok(map) = self.entries.lock() {
+            let _ = save(&state.join("gen-cache.json"), &*map);
+        }
+    }
+    pub fn sources(&self, path: &Path, use_cache: bool) -> Result<String> {
+        if use_cache
+            && path.is_dir()
+            && let Some(stamp) = gen_source(path)
+        {
+            let key = text(path).to_owned();
+            if let Some((old_gen, old_digest)) = self.entries.lock().unwrap().get(&key)
+                && old_gen == &stamp
+            {
+                return Ok(old_digest.clone());
+            }
+            let d = sources(path)?;
+            if gen_source(path).as_ref() == Some(&stamp) {
+                self.entries.lock().unwrap().insert(key, (stamp, d.clone()));
+                self.dirty.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+            return Ok(d);
+        }
+        sources(path)
+    }
+    pub fn outputs(&self, path: &Path, use_cache: bool) -> Result<String> {
+        if use_cache
+            && path.is_dir()
+            && let Some(stamp) = gen_output(path)
+        {
+            let key = format!("out:{}", text(path));
+            if let Some((old_gen, old_digest)) = self.entries.lock().unwrap().get(&key)
+                && old_gen == &stamp
+            {
+                return Ok(old_digest.clone());
+            }
+            let d = outputs(path)?;
+            if gen_output(path).as_ref() == Some(&stamp) {
+                self.entries.lock().unwrap().insert(key, (stamp, d.clone()));
+                self.dirty.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+            return Ok(d);
+        }
+        outputs(path)
+    }
 }
 #[derive(Clone, Copy)]
 enum Kind<'a> {
@@ -128,7 +221,12 @@ pub fn mirror(args: &Args) -> Result<String> {
     Ok(id)
 }
 
-pub fn capture(a: &Args, p: &Project, pack: &Packages) -> Result<Map<String>> {
+pub fn capture(
+    a: &Args,
+    p: &Project,
+    pack: &Packages,
+    gen_cache: Option<&GenCache>,
+) -> Result<Map<String>> {
     let mut roots = std::collections::BTreeSet::new();
     if let Some(config) = &a.config {
         require!(
@@ -177,7 +275,11 @@ pub fn capture(a: &Args, p: &Project, pack: &Packages) -> Result<Map<String>> {
             Ok((
                 text(rel).into(),
                 if root.try_exists()? {
-                    sources(&root)?
+                    if let Some(gc) = gen_cache {
+                        gc.sources(&root, a.reuse && !a.cold && !a.repair)?
+                    } else {
+                        sources(&root)?
+                    }
                 } else {
                     String::new()
                 },
