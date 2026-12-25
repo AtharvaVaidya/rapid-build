@@ -185,3 +185,58 @@ pub fn capture(a: &Args, p: &Project, pack: &Packages) -> Result<Map<String>> {
         })
         .collect()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mirrored_headers_and_binary_artifacts_invalidate_receipts() -> Result<()> {
+        let root = file::unique(&env::temp_dir().canonicalize()?, "mirror-test");
+        fs::create_dir(&root)?;
+        let result = (|| -> Result<()> {
+            let project = root.join("source/Test.xcodeproj");
+            let packages = root.join("packages");
+            let checkout = packages.join("checkouts/library");
+            let framework = packages.join("artifacts/library/Library.xcframework");
+            for dir in [&project, &checkout, &framework] {
+                fs::create_dir_all(dir)?;
+            }
+            fs::write(project.join("project.pbxproj"), b"{}")?;
+            fs::write(checkout.join(".gitignore"), b"Generated.h\n")?;
+            let inputs = [checkout.join("Generated.h"), framework.join("Library")];
+            for input in &inputs {
+                fs::write(input, b"old")?;
+            }
+            let args = Args::parse(
+                args![
+                    "build",
+                    "-project",
+                    text(&project),
+                    "--packages",
+                    text(&packages),
+                    "--reuse-dependencies"
+                ]
+                .into_iter(),
+            )?;
+            fs::create_dir_all(&args.state)?;
+            let mut prior = mirror(&args)?;
+            for input in inputs {
+                assert_eq!(mirror(&args)?, prior);
+                let modified = input.metadata()?.modified()?;
+                fs::write(&input, b"new")?;
+                fs::File::options()
+                    .write(true)
+                    .open(&input)?
+                    .set_modified(modified)?;
+                let next = mirror(&args)?;
+                assert_ne!(next, prior);
+                assert_eq!(next, mirror_hash(&packages)?);
+                prior = next;
+            }
+            Ok(())
+        })();
+        fs::remove_dir_all(&root)?;
+        result
+    }
+}
