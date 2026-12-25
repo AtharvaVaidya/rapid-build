@@ -204,8 +204,8 @@ Always compare your app's behavior, resources, and extensions against an indepen
 
 ---
 
-## Contributing & License
+## Contributions & License
 
-Rapid is currently in early experimental development. Issues and minimal reproducible bug reports (especially around unsupported project layouts, invalidation edge cases, or compiler-output mismatches against `--cold`) are very welcome.
+Rapid is shared publicly for reading, learning, and use under its license, and is not accepting external issues or pull requests.
 
 Rapid is licensed under the [MIT + No Capture License (MITNC-1.1)](LICENSE) (`LicenseRef-MITNC-1.1`) — a source-available license granting MIT permissions to everyone except AI labs practicing asymmetric research restrictions or VIP gating, with text-and-data-mining rights reserved (EU 2019/790 Art. 4(3)) while still permitting ephemeral AI tool use by non-excluded users.
