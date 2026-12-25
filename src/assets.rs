@@ -145,7 +145,7 @@ fn resource(
     }
     Ok(())
 }
-fn locales(root: &Path, node: &Node, dest: &Path) -> Result<()> {
+fn locales(root: &Path, node: &Node, visit: &mut impl FnMut(&Path) -> Result<()>) -> Result<()> {
     for p in listing(root)? {
         if node.excludes.contains(&p)
             || node.resources.iter().any(|(r, _)| r == &p)
@@ -155,9 +155,9 @@ fn locales(root: &Path, node: &Node, dest: &Path) -> Result<()> {
             continue;
         }
         if p.extension().is_some_and(|e| e == "lproj") {
-            clone_tree(&p, &dest.join(child(&p)?))?
+            visit(&p)?
         } else {
-            locales(&p, node, dest)?
+            locales(&p, node, visit)?
         }
     }
     Ok(())
@@ -313,7 +313,7 @@ fn package(b: &Build, n: &Node, dir: &Path) -> Result<()> {
         resource(path, mode == "copy", &n.excludes, &dest, &mut catalogs)?
     }
     if locale.is_some() {
-        locales(&n.path, n, &dest)?
+        locales(&n.path, n, &mut |p| clone_tree(p, &dest.join(child(p)?)))?
     }
     if !catalogs.is_empty() {
         let flags = args!["--target-device", "iphone", "--target-device", "ipad"];
@@ -346,7 +346,7 @@ fn binary(b: &Build, n: &Node, dir: &Path) -> Result<()> {
     if kind.contains("universal binary") {
         b.t.run(
             &format!("thin.{name}"),
-            &args![
+            &args![fixed;
                 text(&b.t.bin.join("lipo")),
                 text(&image),
                 "-thin",
@@ -386,7 +386,7 @@ fn binary(b: &Build, n: &Node, dir: &Path) -> Result<()> {
     }
     let lib = if dynamic {
         let result =
-            b.t.command(&args!["/usr/bin/codesign", "-d", text(&slice)])
+            b.t.command(&args![fixed; "/usr/bin/codesign", "-d", text(&slice)])
                 .output()?;
         if result.status.success() {
             slice.clone()
@@ -398,7 +398,7 @@ fn binary(b: &Build, n: &Node, dir: &Path) -> Result<()> {
             let out = dir.join("stripped");
             b.t.run(
                 &format!("strip.{name}"),
-                &args![
+                &args![fixed;
                     text(&b.t.bin.join("strip")),
                     "-D",
                     "-S",
@@ -418,7 +418,7 @@ fn binary(b: &Build, n: &Node, dir: &Path) -> Result<()> {
         let clang = b.t.bin.join("clang");
         b.t.run(
             &format!("empty.{name}"),
-            &args![
+            &args![fixed;
                 text(&clang),
                 "-isysroot",
                 text(&b.t.sdk),
@@ -435,7 +435,7 @@ fn binary(b: &Build, n: &Node, dir: &Path) -> Result<()> {
         )?;
         b.t.run(
             &format!("wrapper.{name}"),
-            &args![
+            &args![fixed;
                 text(&clang),
                 "-isysroot",
                 text(&b.t.sdk),
@@ -457,7 +457,7 @@ fn binary(b: &Build, n: &Node, dir: &Path) -> Result<()> {
     let out = runtime.join(name);
     b.t.run(
         &format!("embed.{name}"),
-        &args![
+        &args![fixed;
             text(&b.t.bin.join("lipo")),
             "-create",
             "-output",
@@ -472,7 +472,69 @@ fn binary(b: &Build, n: &Node, dir: &Path) -> Result<()> {
     }
     Ok(())
 }
-pub fn stage(b: &Build, name: &str, dir: &Path) -> Result<()> {
+fn cached_resources(b: &Build, name: &str) -> Result<Option<reuse::Slot>> {
+    let mut sources = Vec::new();
+    let plan = if let Some(n) = b.g.nodes.get(name) {
+        if n.language == Language::Binary {
+            // Include the selected slice, even for a local package.
+            sources.push(n.framework(b.a)?);
+        } else if !n.resources.is_empty() {
+            sources.extend(n.resources.iter().map(|(p, _)| p.clone()));
+            if b.pack.docs[&n.owner]["defaultLocalization"].is_string() {
+                locales(&n.path, n, &mut |p| {
+                    sources.push(p.to_owned());
+                    Ok(())
+                })?;
+            }
+        } else {
+            return Ok(None);
+        }
+        hash((n, &b.pack.docs[&n.owner]))?
+    } else {
+        let e = b.entry(name)?;
+        sources.extend(e.resources.iter().cloned());
+        if let Some(p) = e.settings.get("INFOPLIST_FILE").filter(|p| !p.is_empty()) {
+            sources.push(inside(&b.a.root, p)?);
+        }
+        hash(e)?
+    };
+    let files = sources
+        .into_iter()
+        .map(|p| Ok((tree::outputs(&p)?, p)))
+        .collect::<Result<Vec<_>>>()?;
+    Ok(Some(reuse::Slot::new(
+        format!("resources.{name}"),
+        (
+            &b.t.identity,
+            &b.a.root,
+            &b.work,
+            &b.p.region,
+            &b.p.config,
+            &b.p.task,
+            plan,
+            files,
+        ),
+    )?))
+}
+
+pub fn prepare(b: &Build, name: &str, dir: &Path) -> Result<bool> {
+    let Some(slot) = (if b.a.reuse {
+        cached_resources(b, name)?
+    } else {
+        None
+    }) else {
+        stage(b, name, dir)?;
+        return Ok(false);
+    };
+    let dest = dir.to_path_buf();
+    if slot.restore(b, std::slice::from_ref(&dest))? {
+        return Ok(true);
+    }
+    stage(b, name, dir)?;
+    slot.stage(b, &[dest])?;
+    Ok(false)
+}
+fn stage(b: &Build, name: &str, dir: &Path) -> Result<()> {
     fs::create_dir_all(dir.join("generated"))?;
     if let Some(n) = b.g.nodes.get(name) {
         if n.language == Language::Binary {

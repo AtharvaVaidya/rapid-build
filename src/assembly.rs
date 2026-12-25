@@ -42,9 +42,9 @@ impl Build<'_> {
             .map(String::as_str)
             .collect()
     }
-    fn stage(&self, k: &str) -> Result<()> {
+    fn stage(&self, k: &str) -> Result<bool> {
         let path = self.resource(k);
-        assets::stage(self, k, &path)?;
+        let reused = assets::prepare(self, k, &path)?;
         if self
             .g
             .nodes
@@ -56,23 +56,30 @@ impl Build<'_> {
                 &self.products.join(format!("{k}.framework")),
             )?;
         }
-        Ok(())
+        Ok(reused)
     }
     fn execute(&self, report: &mut Value) -> Result<()> {
         let start = Instant::now();
         let inputs = tree::capture(self.a, self.p, self.pack)?;
-        for dir in [&self.out, &self.imports, &self.products, &self.pcm] {
+        if !self.a.reuse {
+            fs::create_dir(&self.pcm)?;
+        }
+        for dir in [&self.out, &self.imports, &self.products] {
             fs::create_dir(dir)?
         }
         save(&self.sdk_map, self.t.sdk_modules()?)?;
-        self.names()
+        let restored = self
+            .names()
             .into_par_iter()
-            .try_for_each(|n| self.stage(n))?;
+            .map(|n| Ok(self.stage(n)?.then_some(n)))
+            .collect::<Result<Vec<_>>>()?;
+        report["resources_reused"] = json!(restored.into_iter().flatten().collect::<Vec<_>>());
         assets::assemble(self)?;
         report["resources"] = json!(start.elapsed().as_secs_f64());
         let compiler = compile::Compiler::plan(self)?;
+        let deps = dependencies::Dependencies::open(&compiler, report)?;
         let t = Instant::now();
-        compiler.execute(report)?;
+        compiler.execute(report, &deps.hits)?;
         report["compile"] = json!(t.elapsed().as_secs_f64());
         let t = Instant::now();
         if self.a.device {
@@ -86,14 +93,21 @@ impl Build<'_> {
         self.p
             .entries
             .par_iter()
+            .filter(|e| !deps.hits.contains(&e.name))
             .try_for_each(|e| compiler.link(e))?;
         report["link"] = json!(t.elapsed().as_secs_f64());
+        let start = Instant::now();
+        deps.stage(self, report)?;
+        report["cache_write"] = json!(start.elapsed().as_secs_f64());
         require!(
             tree::capture(self.a, self.p, self.pack)? == inputs
                 && tree::mirror(self.a)? == self.pack.mirror
                 && self.t.fingerprint()? == self.t.identity,
             "Build inputs changed"
         );
+        if self.a.reuse {
+            reuse::publish(self)?;
+        }
         let key = hash((&self.t.identity, &inputs, &self.pack.mirror, &self.p.task))?;
         report["product"] = json!(self.publish(&key)?);
         report["key"] = json!(key);

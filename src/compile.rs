@@ -5,7 +5,7 @@ use assembly::Build;
 use flags::{map, swift};
 use graph::Language;
 use jobs::{Task, Tasks};
-use std::{os::unix::fs::PermissionsExt, sync::OnceLock};
+use std::os::unix::fs::PermissionsExt;
 
 pub struct Unit {
     pub lang: Language,
@@ -19,9 +19,6 @@ pub struct Unit {
     pub parts: usize,
     pub weights: Vec<u64>,
     pub primary: bool,
-    pub key: OnceLock<String>,
-    pub exported: OnceLock<String>,
-    pub hit: OnceLock<bool>,
 }
 pub struct Compiler<'a, 'b> {
     pub b: &'a Build<'b>,
@@ -230,9 +227,6 @@ impl<'a, 'b> Compiler<'a, 'b> {
                     parts,
                     weights,
                     primary,
-                    key: OnceLock::new(),
-                    exported: OnceLock::new(),
-                    hit: OnceLock::new(),
                 },
             );
         }
@@ -358,14 +352,17 @@ impl<'a, 'b> Compiler<'a, 'b> {
         fs::remove_dir(dest)?;
         Ok(())
     }
-    pub fn execute(&self, report: &mut Value) -> Result<()> {
+    pub fn execute(&self, report: &mut Value, reused: &Set) -> Result<()> {
         let b = self.b;
         let mut tasks = Tasks::new();
         for (name, u) in &self.units {
+            if reused.contains(name) {
+                continue;
+            }
             let k = name.as_str();
             let before = b.g.closure[k]
                 .iter()
-                .filter(|s| self.units.contains_key(*s))
+                .filter(|s| self.units.contains_key(*s) && !reused.contains(*s))
                 .map(|s| format!("api:{s}"))
                 .collect::<Vec<_>>();
             let combined = u.interface.is_some()
@@ -428,7 +425,12 @@ impl<'a, 'b> Compiler<'a, 'b> {
             }
         }
         jobs::schedule(&tasks, b.a.jobs)?;
-        report["compiled_units"] = json!(self.units.keys().collect::<Vec<_>>());
+        report["compiled_units"] = json!(
+            self.units
+                .keys()
+                .filter(|k| !reused.contains(*k))
+                .collect::<Vec<_>>()
+        );
         report["source_count"] = json!(self.units.values().map(|u| u.files.len()).sum::<usize>());
         Ok(())
     }
@@ -440,14 +442,13 @@ impl<'a, 'b> Compiler<'a, 'b> {
             .filter(|n| self.units.contains_key(*n));
         if b.a.device {
             let files = keys
-                .map(|k| {
+                .flat_map(|k| {
                     if k == &e.name {
                         self.units[k].outputs.clone()
                     } else {
                         vec![b.out.join(k).join("package.o")]
                     }
                 })
-                .flatten()
                 .collect::<Vec<_>>();
             list(&listing, files.iter())?;
         } else {

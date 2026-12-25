@@ -29,15 +29,15 @@ fn visit(path: &Path, kind: Kind) -> Result<String> {
     if meta.is_file() {
         return hash((mode, digest(&file::contents(path)?)));
     }
-    if let Kind::Mirror(pkg) = kind {
-        if meta.is_symlink() {
-            require!(
-                path != pkg && path.canonicalize()?.starts_with(pkg),
-                "External package link: {}",
-                path.display()
-            );
-            return hash((mode, fs::read_link(path)?));
-        }
+    if let Kind::Mirror(pkg) = kind
+        && meta.is_symlink()
+    {
+        require!(
+            path != pkg && path.canonicalize()?.starts_with(pkg),
+            "External package link: {}",
+            path.display()
+        );
+        return hash((mode, fs::read_link(path)?));
     }
     require!(
         meta.is_dir(),

@@ -29,7 +29,21 @@ pub fn map(b: &Build, n: &Node) -> Result<PathBuf> {
     require!(!cache.is_symlink(), "Unexpected map link");
     let source = cache.join(digest(data.as_bytes()));
     if !source.try_exists()? {
-        write(&source, &data)?
+        let prior =
+            b.a.source()
+                .filter(|_| b.a.reuse)
+                .map(|p| p.join("maps").join(digest(data.as_bytes())));
+        if let Some(map) = prior.filter(|p| p.is_file()) {
+            file::private(map.parent().unwrap())?;
+            require!(
+                !map.is_symlink() && file::contents(&map)? == data.as_bytes(),
+                "Damaged input map"
+            );
+            fs::create_dir_all(&cache)?;
+            file::clone_tree(&map, &source)?;
+        } else {
+            write(&source, &data)?;
+        }
     }
     require!(
         file::contents(&source)? == data.as_bytes(),

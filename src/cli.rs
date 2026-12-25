@@ -16,6 +16,7 @@ pub struct Args {
     pub release: bool,
     pub device: bool,
     pub cold: bool,
+    pub reuse: bool,
     pub json: bool,
     pub repair: bool,
 }
@@ -77,12 +78,12 @@ impl Args {
                         "Invalid or repeated option: {key}"
                     );
                 }
-                "--cold" | "--json" | "--repair" if v.is_none() => {
+                "--cold" | "--json" | "--repair" | "--reuse-dependencies" if v.is_none() => {
                     switches.insert(key.to_owned());
                 }
                 "--help" | "-h" => {
                     println!(
-                        "rapid [plan|build] -project PROJECT -scheme NAME [-derivedDataPath DIR]\n  [--config FILE] [--packages MIRROR] [--prebuilt DIR] [--cold] [--json]\n  [-sdk iphonesimulator|iphoneos] [-configuration Debug|Release] [-jobs N]"
+                        "rapid [plan|build] -project PROJECT -scheme NAME [-derivedDataPath DIR]\n  [--config FILE] [--packages MIRROR] [--prebuilt DIR] [--cold] [--reuse-dependencies] [--json]\n  [-sdk iphonesimulator|iphoneos] [-configuration Debug|Release] [-jobs N]"
                     );
                     std::process::exit(0)
                 }
@@ -124,7 +125,7 @@ impl Args {
                 && !data
                     .iter()
                     .any(|p| p == ".git" || p == "Vendor" || p == "Snapshots")
-                && !env::var_os("HOME").is_some_and(|home| Path::new(&home) == data),
+                && env::var_os("HOME").is_none_or(|home| Path::new(&home) != data),
             "Choose a private output directory outside the project or under .build"
         );
         let jobs = options
@@ -174,7 +175,7 @@ impl Args {
             if let Some(v) = options.get(key) {
                 require!(v == a || v == b, "Unknown {key}");
                 require!(
-                    !device.is_some_and(|d| d != (v == a)),
+                    device.is_none_or(|d| d == (v == a)),
                     "Conflicting destinations"
                 );
                 device = Some(v == a);
@@ -185,6 +186,11 @@ impl Args {
             Some("Debug") | None => false,
             _ => fail!("Expected Debug or Release"),
         };
+        let reuse = switches.contains("--reuse-dependencies");
+        require!(
+            !reuse || !(cold || plan || device.unwrap_or(false) || release),
+            "--reuse-dependencies supports simulator Debug builds without --cold"
+        );
         let cache = data.join("Rapid.noindex");
         let state = if cold {
             file::unique(&cache, "cold")
@@ -205,6 +211,7 @@ impl Args {
             device: device.unwrap_or(false),
             release,
             cold,
+            reuse,
             json: switches.contains("--json"),
             repair,
         })

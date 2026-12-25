@@ -18,6 +18,7 @@ macro_rules! require {
     ($condition:expr, $($arg:tt)*) => {if !$condition {fail!($($arg)*)}};
 }
 macro_rules! args {
+    (fixed; $($arg:expr),* $(,)?) => {[$(($arg).to_string()),*]};
     ($($arg:expr),* $(,)?) => {vec![$(($arg).to_string()),*]};
 }
 mod accessor;
@@ -26,12 +27,14 @@ mod assets;
 mod bundle;
 mod cli;
 mod compile;
+mod dependencies;
 mod file;
 mod flags;
 mod graph;
 mod jobs;
 mod packages;
 mod project;
+mod reuse;
 mod tools;
 mod tree;
 use cli::Args;

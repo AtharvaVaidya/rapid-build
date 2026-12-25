@@ -4,6 +4,24 @@ Build an unsigned arm64 iOS app from a project and its pinned packages. Rapid re
 
 This is an experimental build driver for a subset of projects. It uses the installed Swift compiler, resource tools and linker. Its main use today is local simulator development.
 
+## Reuse dependencies with the experimental Rust driver
+
+For simulator Debug builds, keep the same checkout and build directory between runs. The first run compiles everything. Later runs restore verified package objects, module interfaces, SDK imports, resources and unaffected extensions. The launch target always compiles and links.
+
+```sh
+cargo build --release
+(cd Examples/Counter && xcodegen generate)
+target/release/rapid build -project Examples/Counter/Counter.xcodeproj \
+  -scheme Counter --config Examples/Counter/rapid.json \
+  -derivedDataPath .build/native-example --reuse-dependencies --json
+```
+
+Run the last command again after an edit. Inspect `compiled_units`, `resources_reused` and `dependencies_cache`. The import counters distinguish files restored from files generated during compilation.
+
+Rapid checks complete units and their transitive dependencies. A shared module edit rebuilds all consumers. Graph or toolchain changes can invalidate more. The cache is local to one build location because compiled imports embed paths. Use only trusted package sources and build directories. If a local entry fails verification, rebuild with `--repair`. For a clean control, replace `--reuse-dependencies` with `--cold`.
+
+Run `cargo test` for the local checks and `cargo test --test reuse -- --ignored` for the SDK integration test.
+
 ## Try the example
 
 Use an arm64 Mac with the developer toolchain, an iOS Simulator SDK, Python 3.9 or later and the `xcodegen` command for the example. Run these commands from the repository root.

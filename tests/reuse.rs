@@ -1,0 +1,132 @@
+//! End-to-end checks use a private copy of the bundled fixture and a separate
+//! build directory for the clean control.
+use serde_json::{Value, json};
+use std::{
+    env, fs,
+    path::PathBuf,
+    process::{Command, Output},
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+struct Fixture(PathBuf);
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+impl Fixture {
+    fn new() -> Self {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = env::temp_dir()
+            .canonicalize()
+            .unwrap()
+            .join(format!("reuse-{}-{stamp}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let fixture = Self(root);
+        for name in ["project", "home", "temp"] {
+            fs::create_dir(fixture.0.join(name)).unwrap();
+        }
+        let copy = fixture
+            .command("/bin/cp")
+            .current_dir("Examples/Counter")
+            .args(["-R", "App", "Library", "project.yml", "rapid.json"])
+            .arg(fixture.0.join("project"))
+            .output()
+            .unwrap();
+        success(&copy);
+        success(
+            &fixture
+                .command("xcodegen")
+                .arg("generate")
+                .output()
+                .unwrap(),
+        );
+        fixture
+    }
+    fn command(&self, tool: &str) -> Command {
+        let mut cmd = Command::new(tool);
+        cmd.current_dir(self.0.join("project"))
+            .env("HOME", self.0.join("home"))
+            .env("CFFIXED_USER_HOME", self.0.join("home"))
+            .env("TMPDIR", self.0.join("temp"));
+        cmd
+    }
+    fn build(&self, reuse: bool) -> Output {
+        self.command(env!("CARGO_BIN_EXE_rapid"))
+            .args([
+                "build",
+                "-project",
+                "Counter.xcodeproj",
+                "-scheme",
+                "Counter",
+                "--config",
+                "rapid.json",
+                "-jobs",
+                "4",
+                "--json",
+                "-derivedDataPath",
+            ])
+            .arg(self.0.join(if reuse { "repeat" } else { "check" }))
+            .arg(if reuse {
+                "--reuse-dependencies"
+            } else {
+                "--cold"
+            })
+            .output()
+            .unwrap()
+    }
+    fn run(&self, reuse: bool) -> (Value, Vec<u8>) {
+        let result = self.build(reuse);
+        success(&result);
+        let stats: Value = serde_json::from_slice(&result.stdout).unwrap();
+        let bytes =
+            fs::read(PathBuf::from(stats["product"].as_str().unwrap()).join("Counter")).unwrap();
+        (stats, bytes)
+    }
+}
+fn success(o: &Output) {
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+}
+
+#[test]
+#[ignore = "requires the simulator SDK and xcodegen"]
+fn verified_dependency_reuse() {
+    let f = Fixture::new();
+    let (first, original) = f.run(true);
+    assert_eq!(first["dependencies_cache"]["reused"], json!([]));
+    let (warm, bytes) = f.run(true);
+    assert_eq!(bytes, original);
+    assert_eq!(warm["compiled_units"], json!(["Counter"]));
+    assert_eq!(warm["dependencies_cache"]["generated_imports"], 0);
+
+    let src = f.0.join("project/Library/Sources");
+    let title = src.join("Components/Title.swift");
+    let initial = fs::read_to_string(&title).unwrap();
+    fs::write(&title, "func title(").unwrap();
+    assert!(!f.build(true).status.success());
+    fs::write(&title, initial.replace("Total", "Count")).unwrap();
+    let (edited, next) = f.run(true);
+    assert_eq!(edited["dependencies_cache"]["reused"], json!(["Model"]));
+    assert_ne!(next, original);
+    assert_eq!(next, f.run(false).1);
+
+    let model = src.join("Model/Count.swift");
+    fs::write(
+        &model,
+        fs::read_to_string(&model).unwrap().replace("+= 1", "+= 2"),
+    )
+    .unwrap();
+    let (changed, last) = f.run(true);
+    assert_eq!(changed["dependencies_cache"]["reused"], json!([]));
+    assert_ne!(last, next);
+    assert_eq!(last, f.run(false).1);
+    let object =
+        f.0.join("repeat/Rapid.noindex/entries/reuse-v1/unit.Model/data/0");
+    fs::write(object, b"broken").unwrap();
+    let bad = f.build(true);
+    assert!(!bad.status.success());
+    assert!(String::from_utf8_lossy(&bad.stderr).contains("Damaged dependency entry"));
+}
