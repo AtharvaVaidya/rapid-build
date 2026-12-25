@@ -1,0 +1,11 @@
+[package]
+name="rapid"
+version="0.2.0"
+edition="2024"
+rust-version="1.89"
+publish=false
+[dependencies]
+serde_json = {version="=1.0.145",features=["preserve_order"]}
+serde = { version = "=1.0.228",features=["derive"] }
+libc="=0.2.185"
+rayon="=1.11.0"
