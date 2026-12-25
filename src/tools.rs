@@ -72,6 +72,9 @@ fn stamp(path: &Path, files: &mut Map<Value>) -> Result<()> {
     }
     Ok(())
 }
+fn binary_digest(path: &Path) -> Result<String> {
+    Ok(digest(&file::contents(path)?))
+}
 impl Tools {
     pub fn new(args: &Args, started: Instant) -> Result<Self> {
         require!(
@@ -221,14 +224,21 @@ impl Tools {
             self.lib.join("host/libSwiftInProcPluginServer.dylib"),
             self.dir.parent().unwrap().join("version.plist"),
             self.sdk.join("SDKSettings.plist"),
-            env::current_exe()?,
         ] {
             stamp(&path, &mut files)?;
         }
         for plugin in &self.plugins {
             stamp(plugin, &mut files)?
         }
-        hash((&self.metadata, &self.sdk, &self.dir, &files, self.release))
+        let exe = binary_digest(&env::current_exe()?)?;
+        hash((
+            &self.metadata,
+            &self.sdk,
+            &self.dir,
+            &files,
+            &exe,
+            self.release,
+        ))
     }
     pub fn minimum<'a>(&'a self, minimum: &'a str) -> Result<&'a str> {
         let limit = self.triple.field("MinimumDeploymentTarget")?;
@@ -307,5 +317,37 @@ impl Tools {
                 .unwrap()
         });
         save(&self.state.parent().unwrap().join("events.json"), &*events)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, SystemTime};
+
+    #[test]
+    fn binary_digest_tracks_contents_not_path_or_metadata() -> Result<()> {
+        let root = file::unique(&env::temp_dir().canonicalize()?, "rapid-exe-digest");
+        fs::create_dir(&root)?;
+        let result = (|| -> Result<()> {
+            let a = root.join("one/rapid");
+            let b = root.join("two/rapid");
+            fs::create_dir(a.parent().unwrap())?;
+            fs::create_dir(b.parent().unwrap())?;
+            write(&a, b"rapid-binary-v1")?;
+            write(&b, b"rapid-binary-v1")?;
+            fs::File::options()
+                .write(true)
+                .open(&b)?
+                .set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000))?;
+            let first = binary_digest(&a)?;
+            let second = binary_digest(&b)?;
+            assert_eq!(first, second);
+            write(&b, b"rapid-binary-v2")?;
+            assert_ne!(first, binary_digest(&b)?);
+            Ok(())
+        })();
+        fs::remove_dir_all(&root)?;
+        result
     }
 }
