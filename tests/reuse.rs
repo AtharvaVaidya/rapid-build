@@ -100,10 +100,12 @@ fn verified_dependency_reuse() {
     let f = Fixture::new();
     let (first, original) = f.run(true);
     assert_eq!(first["dependencies_cache"]["reused"], json!([]));
+    assert_eq!(first["import_tasks"], 1);
     let (warm, bytes) = f.run(true);
     assert_eq!(bytes, original);
     assert_eq!(warm["cache"], json!("product"));
     assert_eq!(warm["compiled_units"], json!([]));
+    assert!(warm["import_tasks"].is_null());
     assert_eq!(warm["dependencies_cache"]["generated_imports"], 0);
 
     let src = f.0.join("project/Library/Sources");
@@ -113,6 +115,7 @@ fn verified_dependency_reuse() {
     assert!(!f.build(true).status.success());
     fs::write(&title, initial.replace("Total", "Count")).unwrap();
     let (edited, next) = f.run(true);
+    assert!(edited["import_tasks"].is_null());
     assert_eq!(edited["dependencies_cache"]["reused"], json!(["Model"]));
     assert_ne!(next, original);
     assert_eq!(next, f.run(false).1);
