@@ -6,6 +6,7 @@ use flags::{map, swift};
 use graph::Language;
 use jobs::{Task, Tasks};
 use std::os::unix::fs::PermissionsExt;
+mod prepare;
 
 pub struct Unit {
     pub lang: Language,
@@ -409,6 +410,10 @@ impl<'a, 'b> Compiler<'a, 'b> {
                 }),
             );
         }
+        let prepare_imports = !b.a.device && !b.a.release && b.a.jobs >= 4 && deps.empty_imports();
+        if prepare_imports {
+            report["import_tasks"] = json!(prepare::enqueue(self, &mut tasks, reused, res_missing));
+        }
         for (name, u) in &self.units {
             if reused.contains(name) {
                 continue;
@@ -474,6 +479,10 @@ impl<'a, 'b> Compiler<'a, 'b> {
                 for (i, group) in u.groups.iter().enumerate() {
                     let weight = if u.lang == Language::Clang {
                         60 + group.len() as u64 * 4
+                    } else if prepare_imports && !b.g.nodes.contains_key(k) {
+                        // A short entry file can load the full dependency closure.
+                        // Give it a worker as soon as its imported modules are ready.
+                        110
                     } else {
                         10 + (group.iter().map(|&j| u.weights[j]).sum::<u64>() / 12000).min(85)
                     };

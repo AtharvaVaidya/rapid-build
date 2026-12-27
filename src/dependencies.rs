@@ -189,6 +189,10 @@ fn fingerprint(c: &Compiler, name: &str, res_keys: &Map<String>) -> Result<Strin
 }
 
 impl Dependencies {
+    pub fn empty_imports(&self) -> bool {
+        !self.pcm_live_hit && self.before.is_empty()
+    }
+
     pub fn open(c: &Compiler, res_keys: &Map<String>, report: &mut Value) -> Result<Self> {
         let b = c.b;
         if !b.a.reuse {
